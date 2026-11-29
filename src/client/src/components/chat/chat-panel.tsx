@@ -13,11 +13,18 @@ import { Text } from '@/components/ui/box';
 import { PlanBar } from './plan-bar';
 import type { Message } from '@/lib/types';
 
-/** Group classification for transcript rendering — memoised outside render. */
+/**
+ * Group classification for transcript rendering — memoised outside render.
+ * `groupKey` is a stable identity for the group across recomputations: the
+ * scan is a single deterministic pass, so each group always lands on the same
+ * counter value. Never use a message's *current* id as the React key — an
+ * in-flight assistant message has no id yet, and one appears mid-turn, which
+ * churns keys and throws away the group's expand/collapse state.
+ */
 type TranscriptionGroup =
-  | { type: 'forkNote'; msg: Message }
-  | { type: 'grouped'; processMessages: Message[]; finalMessage: Message }
-  | { type: 'single'; msg: Message };
+  | { type: 'forkNote'; msg: Message; groupKey: string }
+  | { type: 'grouped'; processMessages: Message[]; finalMessage: Message; groupKey: string }
+  | { type: 'single'; msg: Message; groupKey: string };
 
 interface ChatPanelProps {
   className?: string;
@@ -95,25 +102,26 @@ export function ChatPanel(props: ChatPanelProps) {
       m.role === 'assistant' && typeof m.content === 'string' && m.content.trim().length > 0;
 
     const result: TranscriptionGroup[] = [];
+    let seq = 0;
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
 
       // Fork note — always rendered individually
       if (msg.forkNote && forkedParentId) {
-        result.push({ type: 'forkNote', msg });
+        result.push({ type: 'forkNote', msg, groupKey: `g${seq++}` });
         i++; continue;
       }
 
       // Sub-agent messages — always rendered individually
       if (msg.role === 'assistant' && msg.agentId) {
-        result.push({ type: 'single', msg });
+        result.push({ type: 'single', msg, groupKey: `g${seq++}` });
         i++; continue;
       }
 
       // Non-assistant → render individually
       if (msg.role !== 'assistant') {
-        result.push({ type: 'single', msg });
+        result.push({ type: 'single', msg, groupKey: `g${seq++}` });
         i++; continue;
       }
 
@@ -127,9 +135,9 @@ export function ChatPanel(props: ChatPanelProps) {
         if (m.agentId) break;
         if (hasText(m)) {
           if (processMessages.length > 0) {
-            result.push({ type: 'grouped', processMessages, finalMessage: m });
+            result.push({ type: 'grouped', processMessages, finalMessage: m, groupKey: `g${seq++}` });
           } else {
-            result.push({ type: 'single', msg: m });
+            result.push({ type: 'single', msg: m, groupKey: `g${seq++}` });
           }
           hasFinal = true; j++; break;
         } else {
@@ -139,9 +147,14 @@ export function ChatPanel(props: ChatPanelProps) {
 
       if (!hasFinal) {
         if (processMessages.length > 1) {
-          result.push({ type: 'grouped', processMessages, finalMessage: processMessages[processMessages.length - 1] });
+          result.push({
+            type: 'grouped',
+            processMessages,
+            finalMessage: processMessages[processMessages.length - 1],
+            groupKey: `g${seq++}`,
+          });
         } else if (processMessages.length === 1) {
-          result.push({ type: 'single', msg: processMessages[0] });
+          result.push({ type: 'single', msg: processMessages[0], groupKey: `g${seq++}` });
         }
         i = j; continue;
       }
@@ -194,7 +207,7 @@ export function ChatPanel(props: ChatPanelProps) {
               if (group.type === 'forkNote') {
                 const msg = group.msg;
                 return (
-                  <div key={msg.id} className="my-2 flex justify-center">
+                  <div key={group.groupKey} className="my-2 flex justify-center">
                     <button
                       type="button"
                       className="inline-flex cursor-pointer select-none items-center gap-2 rounded-lg border border-[#30363d] bg-[#161b22]/30 px-3 py-1.5 text-xs text-[#58a6ff]/80 transition-colors hover:text-[#58a6ff]"
@@ -211,7 +224,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 const { processMessages, finalMessage } = group;
                 return (
                   <TurnGroup
-                    key={finalMessage.id || `group-${idx}`}
+                    key={group.groupKey}
                     processMessages={processMessages}
                     finalMessage={finalMessage}
                   />
@@ -223,7 +236,7 @@ export function ChatPanel(props: ChatPanelProps) {
               if (msg.role === 'assistant' && msg.agentId) {
                 const sub = subagents.find((a) => a.agentId === msg.agentId);
                 return (
-                  <div key={msg.id} className="mb-2 flex justify-start">
+                  <div key={group.groupKey} className="mb-2 flex justify-start">
                     <div className="min-w-0 max-w-[90%]">
                       <MessageBubble
                         role={msg.role}
