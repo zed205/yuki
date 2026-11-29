@@ -16,8 +16,71 @@ function serializeSteps(steps: PlanStep[]): string {
   return JSON.stringify(steps);
 }
 
+const isStepStatus = (v: unknown): v is PlanStep['status'] =>
+  v === 'pending' || v === 'in_progress' || v === 'completed' || v === 'cancelled';
+
+/**
+ * Normalise one step into a PlanStep.
+ *
+ * The tool schema declares `steps` as `string[]`, but models sometimes send
+ * structured steps — `{ "status": "in_progress", "title": "…" }`. Those objects
+ * used to be stored verbatim as `description`, which crashed the client's
+ * React render (error #31: "Objects are not valid as a React child"). Accept
+ * both shapes here so `description` is always a string.
+ */
+function normalizeStep(
+  raw: unknown,
+  index: number,
+  defaultStatus: PlanStep['status'],
+): PlanStep {
+  let description = '';
+  let status: PlanStep['status'] | undefined;
+
+  if (typeof raw === 'string') {
+    description = raw;
+  } else if (raw && typeof raw === 'object') {
+    const step = raw as Record<string, unknown>;
+
+    for (const key of ['description', 'title', 'text', 'content']) {
+      const candidate = step[key];
+      if (typeof candidate === 'string') {
+        description = candidate;
+        break;
+      }
+      // `description` may itself be the nested step object the model sent
+      // (stored verbatim by an earlier version), so look one level deeper.
+      if (candidate && typeof candidate === 'object') {
+        const nested = candidate as Record<string, unknown>;
+        const text = nested.title ?? nested.description ?? nested.text ?? nested.content;
+        if (typeof text === 'string') {
+          description = text;
+          if (isStepStatus(nested.status)) status = nested.status;
+          break;
+        }
+      }
+    }
+
+    if (description === '' && typeof step.id === 'string') description = step.id;
+    // A status on the step itself outranks the wrapper's default, but a status
+    // already carried by the wrapper (e.g. from plan_update) wins.
+    if (status === undefined && isStepStatus(step.status)) status = step.status;
+  }
+
+  return {
+    id: String(index),
+    description,
+    status: status ?? defaultStatus,
+  };
+}
+
+/**
+ * Steps are stored as JSON; older rows may contain structured step objects.
+ * Normalising on read keeps those rows renderable (and keeps `plan_get` output
+ * sane) without needing a data migration.
+ */
 function deserializeSteps(data: string): PlanStep[] {
-  return JSON.parse(data);
+  const raw = JSON.parse(data);
+  return Array.isArray(raw) ? raw.map((s, i) => normalizeStep(s, i, 'pending')) : [];
 }
 
 function serializePlan(plan: Plan): { title: string; steps: string; created_at: number; updated_at: number } {
@@ -73,17 +136,14 @@ export function loadPlans(): void {
   }
 }
 
-export function planCreate(sessionId: string, title: string, steps: string[]): Plan {
+export function planCreate(sessionId: string, title: string, steps: unknown): Plan {
   const db: Database.Database = getDb();
   const now = Date.now();
-  const planSteps = steps.map((s, i) => ({
-    id: String(i),
-    description: s,
-    status: 'pending' as const,
-  }));
+  const list = Array.isArray(steps) ? steps : typeof steps === 'string' ? [steps] : [];
+  const planSteps = list.map((s, i) => normalizeStep(s, i, 'pending'));
   const plan: Plan = {
     id: `${sessionId}-plan`,
-    title,
+    title: typeof title === 'string' ? title : '',
     steps: planSteps,
     createdAt: new Date(now),
     updatedAt: new Date(now),
