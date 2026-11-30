@@ -36,6 +36,20 @@ export const isSummaryMessage = (m: Partial<Message> & { role: string }) =>
   typeof m.content === 'string' &&
   m.content.startsWith(SUMMARY_PREFIX);
 
+/**
+ * Dev-only preview of transcript pruning.
+ *
+ * Once a compaction has completed, the turns it folded into the summary stay in
+ * the transcript (dimmed) in the legacy UI. They are kept in the database either
+ * way, so search, forks and a manual refresh still see the full history — only
+ * the React message array is what needs to stay small. Flipping this off restores
+ * the legacy "dim the folded turns" behaviour.
+ */
+const PRUNE_COMPACTED_IN_TRANSCRIPT = true; // dev instance — promote when validated
+
+export const isCompactedTurn = (m: Partial<Message> & { role: string }) =>
+  m.compacted === true;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -333,10 +347,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         m.role === 'user' || m.role === 'assistant' || isSummaryMessage(m);
 
       // Map over the FULL transcript (to preserve server-side indices for
-      // session:fork), then filter to the renderable subset.
+      // session:fork), then filter to the renderable subset. Folded-away turns
+      // are dropped too when transcript pruning is on — the summary already
+      // stands in for them.
       const history = (data.messages || [])
         .map((m, i) => ({ m, serverIndex: i }))
-        .filter(({ m }) => keep(m))
+        .filter(({ m }) =>
+          keep(m) &&
+          (!PRUNE_COMPACTED_IN_TRANSCRIPT || !isCompactedTurn(m)),
+        )
         .map(({ m, serverIndex }) => ({
           id: m.id || `hist-${serverIndex}`,
           role: (m.role === 'user' ? 'user' : m.role === 'system' ? 'system' : 'assistant') as Message['role'],
@@ -497,7 +516,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             desktopNotifications:
               (sd.config.desktopNotifications as boolean) ?? true,
             chunkUpdateIntervalMs:
-              (sd.config.chunkUpdateIntervalMs as number) ?? 250,
+              (sd.config.chunkUpdateIntervalMs as number) ?? 500,
             model: (sd.config.model as string) || undefined,
             endpoint: (sd.config.endpoint as string) || undefined,
             contextWindow:
@@ -1082,11 +1101,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     // --- Context compaction ---
 
     unsubs.push(
-      on('context:compacted', () => {
+      on('context:compacted', (data) => {
         setCompactState('done');
+        const cd = data as { sessionId?: string };
+        const sid = currentSessionRef.current;
+        // Dev preview of transcript pruning: the turns a compaction folded into
+        // the summary leave the transcript window the moment it completes, so
+        // React sheds those nodes without waiting on the REST refresh. Skip when
+        // the event belongs to a different session.
+        if (PRUNE_COMPACTED_IN_TRANSCRIPT && sid && (!cd.sessionId || cd.sessionId === sid)) {
+          setMessages((prev) =>
+            prev.some((m) => isCompactedTurn(m))
+              ? prev.filter((m) => !isCompactedTurn(m))
+              : prev,
+          );
+        }
         // Refresh the transcript so the freshly-written summary shows up in
         // history; defer until the turn settles if the model is mid-turn.
-        const sid = currentSessionRef.current;
         if (sid) {
           if (!isWaitingRef.current) {
             void loadSession(sid);

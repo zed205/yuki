@@ -92,6 +92,7 @@ const defaultConfig: Config = {
     enableImagePaste: true,
     collapseThinkingTools: true,
     desktopNotifications: true,
+    chunkUpdateIntervalMs: 500, // ms between chat token flush during streaming (range: 50–2000ms)
   },
   autoSessionSummary: true,
   desktop: {
