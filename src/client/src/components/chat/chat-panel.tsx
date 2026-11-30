@@ -103,25 +103,29 @@ export function ChatPanel(props: ChatPanelProps) {
 
     const result: TranscriptionGroup[] = [];
     let seq = 0;
+    // Session-scoped prefix: switching sessions must yield fresh components,
+    // never reuse a previous session's expand/collapse state at slot g0.
+    const keyPrefix = `${currentSessionId ?? ''}:`;
+    const nextKey = () => `${keyPrefix}g${seq++}`;
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
 
       // Fork note — always rendered individually
       if (msg.forkNote && forkedParentId) {
-        result.push({ type: 'forkNote', msg, groupKey: `g${seq++}` });
+        result.push({ type: 'forkNote', msg, groupKey: nextKey() });
         i++; continue;
       }
 
       // Sub-agent messages — always rendered individually
       if (msg.role === 'assistant' && msg.agentId) {
-        result.push({ type: 'single', msg, groupKey: `g${seq++}` });
+        result.push({ type: 'single', msg, groupKey: nextKey() });
         i++; continue;
       }
 
       // Non-assistant → render individually
       if (msg.role !== 'assistant') {
-        result.push({ type: 'single', msg, groupKey: `g${seq++}` });
+        result.push({ type: 'single', msg, groupKey: nextKey() });
         i++; continue;
       }
 
@@ -135,9 +139,9 @@ export function ChatPanel(props: ChatPanelProps) {
         if (m.agentId) break;
         if (hasText(m)) {
           if (processMessages.length > 0) {
-            result.push({ type: 'grouped', processMessages, finalMessage: m, groupKey: `g${seq++}` });
+            result.push({ type: 'grouped', processMessages, finalMessage: m, groupKey: nextKey() });
           } else {
-            result.push({ type: 'single', msg: m, groupKey: `g${seq++}` });
+            result.push({ type: 'single', msg: m, groupKey: nextKey() });
           }
           hasFinal = true; j++; break;
         } else {
@@ -146,15 +150,16 @@ export function ChatPanel(props: ChatPanelProps) {
       }
 
       if (!hasFinal) {
-        if (processMessages.length > 1) {
+        if (processMessages.length > 0) {
+          // A run of thinking/tool messages with no final text — still an
+          // accordion, so a one-message turn (the common case while a turn is
+          // in flight) shows its live trace instead of an empty bubble.
           result.push({
             type: 'grouped',
             processMessages,
             finalMessage: processMessages[processMessages.length - 1],
-            groupKey: `g${seq++}`,
+            groupKey: nextKey(),
           });
-        } else if (processMessages.length === 1) {
-          result.push({ type: 'single', msg: processMessages[0], groupKey: `g${seq++}` });
         }
         i = j; continue;
       }
@@ -162,7 +167,7 @@ export function ChatPanel(props: ChatPanelProps) {
       i = j;
     }
     return result;
-  }, [messages, forkedParentId]);
+  }, [messages, forkedParentId, currentSessionId]);
 
   // ── Stable fork-note handler (switchSession is stable in context) ──────────
   const handleViewForkSource = useMemo(() => {
@@ -227,6 +232,7 @@ export function ChatPanel(props: ChatPanelProps) {
                     key={group.groupKey}
                     processMessages={processMessages}
                     finalMessage={finalMessage}
+                    isTurnLive={busy && idx === groups.length - 1}
                   />
                 );
               }
