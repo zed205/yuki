@@ -7,6 +7,10 @@ import { getConfig } from './config';
 import { tools, toolDefinitions, toolNames, planToolNames, subAgentToolNames, truncateOutput } from './tools';
 import { Message, ToolCall, Session, Plan, PlanStep, Attachment, ModelConfig } from '../shared/types';
 import { planCreate, planUpdate, planGet, planRemove, getPlanSummary } from './plan';
+import {
+  createGoal, getGoal, updateGoalTask, setGoalTasks,
+  completeGoal, blockGoal, pauseGoal, updateGoalStatus as resumeGoal, removeGoal, formatGoalSummary,
+} from './goals';
 import { getAgentModel, getActiveModelName, setActiveModelName, getNamedModels, loadVoiceSystemPrompt, getEffectiveThinking, getSubAgentConfig, getModelReasoningEffort } from './config';
 import { getProject } from './project';
 import { AudioPipeline } from './audio';
@@ -1398,6 +1402,67 @@ export class Agent {
         return await this.saveAttachedFile(params.index, params.filename);
       case 'view_image':
         return await tools.view_image(params.filePath, projectPath || this.currentProjectPath || undefined);
+      case 'goal_create': {
+        if (!sessionId) return 'Error: no active session';
+        const objective = params.objective as string;
+        if (!objective) return 'Error: objective is required for goal creation.';
+        const tasks = params.tasks as Array<{id?:string; title:string; verification_contract?:string}> | undefined;
+        const goal = createGoal(sessionId, objective, tasks);
+        if (!goal) return 'Failed to create goal.';
+        return JSON.stringify({ ok: true, ...goal });
+      }
+      case 'goal_get': {
+        if (!sessionId) return 'Error: no active session';
+        const goal = getGoal(sessionId);
+        if (!goal) return 'No active goal in this session.';
+        return formatGoalSummary(goal);
+      }
+      case 'goal_update_task': {
+        if (!sessionId || !params.task_id || !params.task_action) {
+          return 'Error: task_id and task_action are required for goal_update_task.';
+        }
+        const result = updateGoalTask(
+          sessionId, params.task_id as string, params.task_action as any,
+          params.evidence as string | undefined, params.reason as string | undefined,
+        );
+        return JSON.stringify(result);
+      }
+      case 'goal_set_tasks': {
+        if (!sessionId) return 'Error: no active session';
+        const tasks = params.tasks as Array<{id?:string; title:string; verification_contract?:string}>;
+        if (!tasks || !Array.isArray(tasks)) return 'Error: tasks array is required.';
+        const goal = setGoalTasks(sessionId, tasks);
+        if (!goal) return 'No active goal to update.';
+        return formatGoalSummary(goal);
+      }
+      case 'goal_complete': {
+        if (!sessionId) return 'Error: no active session';
+        const result = completeGoal(sessionId, params.summary as string | undefined);
+        return JSON.stringify(result);
+      }
+      case 'goal_block': {
+        if (!sessionId || !params.reason) return 'Error: reason is required for goal_block.';
+        const goal = blockGoal(sessionId, params.reason as string);
+        if (!goal) return 'No active goal to block.';
+        return formatGoalSummary(goal);
+      }
+      case 'goal_pause': {
+        if (!sessionId || !params.reason) return 'Error: reason is required for goal_pause.';
+        const goal = pauseGoal(sessionId, params.reason as string);
+        if (!goal) return 'No active goal to pause.';
+        return formatGoalSummary(goal);
+      }
+      case 'goal_resume': {
+        if (!sessionId) return 'Error: no active session';
+        const goal = resumeGoal(sessionId, 'resume', params.reason as string | undefined);
+        if (!goal) return 'No active goal to resume.';
+        return formatGoalSummary(goal);
+      }
+      case 'goal_remove': {
+        if (!sessionId) return 'Error: no active session';
+        removeGoal(sessionId);
+        return 'Completed goal removed.';
+      }
       case 'spawn_agent':
         return await this.spawnSubAgent(params, sessionId);
       case 'agent_result':

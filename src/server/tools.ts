@@ -737,7 +737,7 @@ export const planToolNames = ['plan_create', 'plan_update', 'plan_get', 'plan_re
 /** Tools that only make sense when sub-agents are enabled (gated in config/UI). */
 export const subAgentToolNames = ['spawn_agent', 'agent_result', 'agent_list', 'agent_kill'];
 
-export const toolDefinitions = [
+export const toolDefinitions: Array<{type:string; function:{name:string; description?:string; parameters?:any}}> = [
   {
     type: 'function',
     function: {
@@ -1575,6 +1575,156 @@ export const toolDefinitions = [
     },
   },
 ];
+
+// ── Goal planning — separate tools per action for cleaner agent dispatch ──
+toolDefinitions.push(
+  {
+    type: 'function',
+    function: {
+      name: 'goal_create',
+      description: "Create a new goal with an objective and optional initial task list. Each task has an id, title, and optional verification_contract. Start here when assigning new work — define the overarching objective first, then break it into discrete tasks with clear success criteria.",
+      parameters: {
+        type: 'object',
+        properties: {
+          objective: { type: 'string', description: 'The goal\'s objective or description.' },
+          tasks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Task identifier (auto-generated if omitted).' },
+                title: { type: 'string', description: 'Task title or description.' },
+                verification_contract: { type: 'string', description: 'What evidence is needed to verify this task is done.', nullable: true },
+              },
+              required: ['title'],
+            },
+            description: 'Optional initial tasks for the goal.',
+          },
+        },
+        required: ['objective'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_get',
+      description: "Get the current active goal's status and progress summary for this session. Call early in any workflow to orient yourself, or revisit anytime you need context on what tasks remain, which are in-flight, and overall completion percentage.",
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_update_task',
+      description: "Update a single task within the active goal. Use start when you begin work, complete with evidence once done, skip only with justification, or reopen to revisit previous work. Apply changes granularly as tasks actually finish — avoid batching updates that haven't happened yet.",
+      parameters: {
+        type: 'object',
+        properties: {
+          task_id: { type: 'string', description: 'Target task id.' },
+          task_action: {
+            type: 'string',
+            enum: ['start', 'complete', 'skip', 'reopen'],
+            description: 'Action for the target task.',
+          },
+          evidence: { type: 'string', description: 'Completion evidence (for complete).', nullable: true },
+          reason: { type: 'string', description: 'Reason (required for skip, optional for others).', nullable: true },
+        },
+        required: ['task_id', 'task_action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_set_tasks',
+      description: "Replace the entire task tree for an active goal and resets all task statuses to pending. Use when your strategy shifts significantly and a full rebuild is cleaner than individual edits — avoid this for minor adjustments; prefer goal_update_task instead.",
+      parameters: {
+        type: 'object',
+        properties: {
+          tasks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Task identifier (auto-generated if omitted).' },
+                title: { type: 'string', description: 'Task title or description.' },
+                verification_contract: { type: 'string', description: 'What evidence is needed to verify this task is done.', nullable: true },
+              },
+              required: ['title'],
+            },
+            description: 'New full list of tasks for the goal.',
+          },
+        },
+        required: ['tasks'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_complete',
+      description: "Complete the current active goal and mark all remaining tasks as completed. Use only when the objective is genuinely fulfilled — this should be the final step, not an escape hatch for stuck goals. Provide a summary describing what was accomplished for future reference.",
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: 'Optional completion summary appended to the objective.', nullable: true },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_block',
+      description: "Block an active goal (requires a reason). A blocked goal cannot proceed until unblocked. Use when an unexpected dependency, blocker, or risk condition makes continuing unsafe — always provide a concrete reason so you can evaluate it later during the resume step.",
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: 'Reason for blocking the goal.' },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_pause',
+      description: "Pause an active goal (requires a reason) for temporary deferral. Use when another task takes priority but you plan to return — distinct from blocking, which signals a fundamental problem. Always document the pause reason so context survives across tool calls and session gaps.",
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: 'Reason for pausing the goal.' },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_resume',
+      description: "Resume a paused or blocked goal back to active status. Call after addressing whatever prompted the pause/block — include a reason explaining why you're ready to proceed so your own reasoning trail stays intact for auditing and future sessions.",
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: 'Reason for resuming the goal.', nullable: true },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'goal_remove',
+      description: "Remove a completed goal's data file and plan entries to clean up workspace clutter. Only call after the goal is fully done — this operation cannot be undone. Use periodically to keep your task list readable, especially when managing multiple goals in long sessions.",
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+);
 
 export const toolNames = toolDefinitions.map(t => t.function.name);
 

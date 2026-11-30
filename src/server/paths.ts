@@ -52,3 +52,4 @@ export const logsDir: string = path.join(dataDir, 'logs');
 export const plansDir: string = path.join(dataDir, 'plans');
 export const projectsDataDir: string = path.join(dataDir, 'projects');
 export const timersPath: string = path.join(dataDir, 'timers.json');
+export const goalPlansDir: string = path.join(dataDir, 'goals');
