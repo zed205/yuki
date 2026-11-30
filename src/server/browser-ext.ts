@@ -203,6 +203,11 @@ export class BrowserExtension {
       case 'status':
         text = jstr(result);
         break;
+      case 'detachAll':
+        text = result && result.detached && Array.isArray(result.tabIds) && result.tabIds.length
+          ? `Released the debugger from ${result.tabIds.length} tab(s): #${result.tabIds.join(', #')} — the "controlled by automated test software" banner is gone`
+          : '(nothing was attached)';
+        break;
       case 'listTabs':
         text = Array.isArray(result?.tabs) && result.tabs.length
           ? result.tabs.map((t: any) => `#${t.id} ${t.active ? '[active] ' : ''}"${t.title || ''}" — ${t.url}${t.group ? ` (group: ${t.group})` : ''}`).join('\n')
@@ -233,11 +238,90 @@ export class BrowserExtension {
           : jstr(result);
         break;
       case 'axClick':
-        text = result?.clicked ? `Clicked AX element #${result.elementIndex} (${result.role || 'node'}) at (${result.x},${result.y})` : jstr(result);
+        text = result?.clicked
+          ? `Clicked AX element #${result.elementIndex} (${result.role || 'node'}) at (${result.x},${result.y})` +
+            (result.forced ? ' — forced, hit-test ignored' : result.hitTested ? ' (hit-tested)' : '') +
+            (result.pointerEventsNone ? ' — target has pointer-events:none, the click landed underneath it' : '') +
+            (result.obscured ? ' — partially obscured (some corners covered)' : '')
+          : jstr(result);
         break;
-      case 'axSetValue':
-        text = result?.set ? `Set AX element #${result.elementIndex} (${result.role || 'node'}) to: ${result.value}` : jstr(result);
+      case 'axSetValue': {
+        if (!result?.set) { text = jstr(result); break; }
+        const o = result.option || null;
+        text = `Set AX element #${result.elementIndex} (${result.role || 'node'}) to: ${Array.isArray(result.value) ? result.value.join(', ') : result.value}`;
+        if (o && o.multiple && Array.isArray(o.selected)) {
+          // Multi-select: list every option that is now selected so the model
+          // can see a partial pick instead of assuming success.
+          text += ` — ${o.selectedCount} selected: ` +
+            o.selected.map((s: any) => `#${s.index} "${s.label}" (value=${s.value})`).join(', ');
+        } else if (o && o.label != null) {
+          text += ` — option #${o.index} "${o.label}" (value=${o.value})`;
+        }
         break;
+      }
+      case 'axSelectOption': {
+        if (!result?.selected) { text = jstr(result); break; }
+        if (result.aria) {
+          text = `Clicked ARIA ${result.role || 'option'} at (${result.at?.x},${result.at?.y}) — ARIA widgets only respond to real clicks` +
+            (result.note ? `.\n${result.note}` : '');
+          break;
+        }
+        const so = result.option || {};
+        text = `Selected option #${so.index} "${so.label}" (value=${so.value}) on AX element #${result.elementIndex}` +
+          (so.multiple ? ` — multi-select, ${so.selectedCount} now selected` : (so.selectValue != null ? ` (control value: ${so.selectValue})` : ''));
+        break;
+      }
+      case 'axAutoFill': {
+        if (!Array.isArray(result?.fields)) { text = jstr(result); break; }
+        const rows = (result.fields as any[]).map((f) => {
+          if (f.ok) {
+            const rb = f.readback && f.readback.value != null ? ` → now "${f.readback.value}"` : '';
+            return `  ok   ${f.field} [${f.tag}] = ${JSON.stringify(f.value)}${rb}`;
+          }
+          return `  FAILED ${f.field}${f.tag ? ` [${f.tag}]` : ''}: ${f.error}`;
+        });
+        text = `Autofill: ${result.filled} of ${result.total} field(s) set\n` + rows.join('\n') +
+          (result.skipped?.length ? `\nSkipped (optional, not found): ${result.skipped.join(', ')}` : '');
+        if (result.filled < result.total) {
+          text += '\nRetry the failures individually with axSetValue / axSelectOption / axUploadFiles, or axTree to find the right element.';
+        }
+        break;
+      }
+      case 'axUploadFiles': {
+        if (!result?.uploaded) { text = jstr(result); break; }
+        if (result.cleared) {
+          text = `Cleared the file selection on ${result.label}` + (result.alreadyEmpty ? ' (it was already empty)' : '');
+          break;
+        }
+        text = `Set ${result.set} file(s) on ${result.label}: ${(result.files || []).join(', ')}` +
+          (result.clamped ? ` — clamped: that input is not "multiple", so only the first of ${result.requested} was kept` : '') +
+          (result.sizes && result.sizes.length ? ` (${result.sizes.join(', ')} bytes)` : '') +
+          (result.accept ? `\ninput accepts: ${result.accept}` : '') +
+          (result.warning ? `\nwarning: ${result.warning}` : '');
+        break;
+      }
+      case 'axFileChooser': {
+        // The extension tags the payload with the sub-action it served, so
+        // arm/list/answer/clear can't be confused (a list result also carries
+        // armed:true).
+        switch (result?.action) {
+          case 'arm': text = `File chooser armed on tab #${result.tabId} — click the page's upload button, then action:"list" to capture it.`; break;
+          case 'clear': text = `File chooser interception cleared on tab #${result.tabId} (a pending chooser, if any, was released).`; break;
+          case 'answer':
+            text = `Answered the open file chooser (${result.mode}) with ${(result.files || []).join(', ')}` +
+              (result.files && result.files[0] === '' ? ' (selection cancelled)' : '');
+            break;
+          case 'list': {
+            const fcOpen = Array.isArray(result.open) ? result.open : [];
+            if (!fcOpen.length) { text = `(no file chooser open)${result.note ? '\n' + result.note : ''}`; break; }
+            text = `OPEN file chooser(s) — answer with axFileChooser:{action:"answer", files:["/abs/path"]}:\n` +
+              fcOpen.map((c: any) => `  ${c.mode === 'selectMultiple' ? 'multiple' : 'single'} selection, backendNodeId ${c.backendNodeId}, open ${Math.round((c.openMs || 0) / 1000)}s${c.stale ? ' (STALE: page navigated)' : ''}`).join('\n');
+            break;
+          }
+          default: text = jstr(result);
+        }
+        break;
+      }
       case 'axType':
         text = result?.typed ? `Typed into AX element ${result.elementIndex != null ? '#' + result.elementIndex : '(focused)'}: ${result.text}` : jstr(result);
         break;

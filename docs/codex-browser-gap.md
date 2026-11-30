@@ -30,41 +30,58 @@
 | 9c | Per-element screenshot | `axScreenshot` (viewport shot + OffscreenCanvas crop) | ✅ |
 | 9d | Reading mode (page → markdown) | `readPage` | ✅ |
 
-## Remaining (#6–7)
+## Remaining (#6–7) — done, except downloads
 
-| # | Codex capability | What it would add to Yuki |
-|---|------------------|---------------------------|
-| 6 | **Select option** (dedicated `<option>` picking) + **form autofill** | `axSetValue` handles a single `<select>` by value or unique label today; a first-class `axSelectOption` + multi-field autofill would match Codex |
-| 7 | **File upload / download** | `axUploadFiles` (set `<input type=file>` via CDP `DOM.setFileInputFiles`) and download capture/monitoring |
+| # | Codex capability | Status |
+|---|------------------|--------|
+| 6 | **Select option** + **form autofill** | ✅ `axSelectOption`, `axAutoFill`, multi-select, ARIA fallbacks |
+| 7 | **File upload / download** | ✅ uploads + file-chooser interception · ⛱ downloads still open |
 
-### #6 — select option / form autofill (partial)
+### #6 — select option / form autofill (done)
 
-Already working: `axSetValue` on a `<select>` picks the option whose `value` matches, else the
-unique option whose `label`/`text` matches. It rejects ambiguous labels and disabled options, and
-verifies the selection stuck (`AX_SET_VALUE_HELPER` in `extension/background.js`).
+- **`axSelectOption:{elementIndex, optionIndex|option|value}`** — three ways to pick, in that
+  preference order: the AX node *is* an `<option>`, an ordinal/label/value on a `<select>`, or
+  an ARIA widget. Every failure lists `Available options: 0:"Apple"(value=apple) …` so the model
+  retries with a real option instead of guessing again.
+- **Option ordinals in the tree** — `axTree` annotates option-role children with `option=N`
+  (counted among sibling option roles, because a native `<select>` nests them under a
+  `MenuListPopup` node, so `parentId` alone is not enough) plus `|selected` / `|disabled`
+  markers so the model can confirm a pick took.
+- **Multi-select** — `axSetValue` takes an array *or* a `"Rust, Go"` string on a
+  `<select multiple>`; the whole selection is replaced in one call and the result lists every
+  option kept. Needed `listbox`/`menu` added to `AX_SETTABLE_ROLES`: Chrome renders a
+  `<select multiple>` as **listbox**, so the path was rejected before it could run.
+- **Batch autofill** — `axAutoFill:{fields:[{label|selector|name, value, optional}]}` resolves by
+  `<label for>`, wrapping label, `aria-label(ledby)`, `name=` and `placeholder=`, then sets each
+  field with `AX_SET_VALUE_HELPER` injected **verbatim** so the two can never drift apart.
+  Reports `filled/total`, a readback per field, `skipped` for `optional` misses, and a retry
+  hint naming the individual actions to use.
+- **ARIA comboboxes/listboxes** — refuse a programmatic value and say what to do instead
+  (`axTree` + `axClick` the option); `axSelectOption` falls back to a trusted click on
+  whichever node the index pointed at.
+- Covered by `check-ax-features.js` (62 checks against a real DOM) and
+  `preflight-helpers.js` (50 checks against the real fixture page).
 
-Still missing:
+### #7 — file upload / download (upload done)
 
-- **Multi-select** — `self.multiple` throws "Multi-select controls are not supported"
-  (`background.js:1120`). Needs `selectedValues: []` plus a native-setter loop.
-- **Pick by option index**, and an explicit *visible text* vs *value* distinction (today they are
-  conflated in one probe).
-- **`axSelectOption` with a helpful failure** — on a miss, return the available options so the
-  model can recover instead of guessing a second time (Codex does this).
-- **ARIA comboboxes** — click the trigger, then click/fill the matching option in the listbox.
-  Native `<select>` only today.
-- **Batch autofill** — one call with a `{label|selector: value}` map and a per-field result
-  report, instead of N round trips of `axSetValue`.
-
-### #7 — file upload / download (not started)
-
-- **`axUploadFiles`** — `DOM.setFileInputFiles` with the `backendNodeId` that `axTree` already
-  resolves; also handles hidden inputs proxied by a custom button. Cheapest item on the list.
-- **File-chooser interception** — `Page.setInterceptFileChooserDialog` +
-  `Page.fileChooserOpened`, so clicking a real "Choose file" button can be answered.
-- **Downloads** — `Browser.setDownloadBehavior` to a managed directory, capture
-  `Page.downloadWillBegin` / `Page.downloadProgress`, expose `downloadList` + `waitForDownload`.
-- **Drop-zone upload** — `Input.dispatchDragEvent` (shares the drag machinery from #13).
+- **`axUploadFiles:{elementIndex|selector, files:["/abs/path"]}`** — `DOM.setFileInputFiles`
+  against the `backendNodeId` `axTree` already resolved, so the AX "Choose File" *button* node
+  **is** the `<input>` and can be filled directly (and a `display:none` input a human cannot
+  reach is still settable).
+- Facts pinned against real Chromium (`cdp-probe*.js`, `preflight-helpers.js`): CDP fires
+  `input`+`change` itself; a non-`multiple` input **clamps to one file** (reported as
+  `clamped`); a path that does not exist is accepted **silently** and lands with `size 0`
+  — surfaced as a warning, since the extension has no filesystem of its own; `files: []`
+  does **not** clear the control, the payload is `['']`.
+- **File-chooser interception** — `axFileChooser:{action:"arm"|"list"|"answer"|"clear"}`.
+  `Page.setInterceptFileChooserDialog` + `Page.fileChooserOpened` capture the chooser a page's
+  own "Choose file" button opens (Shopify/Dropbox style) with its `mode` and `backendNodeId`.
+  Interception survives navigation, but a pending chooser does **not** freeze the page (unlike
+  a JS dialog) and cannot be dismissed with Escape — `action:"clear"` is what releases it.
+- **Required fix:** `ensureAttached` never enabled `DOM.enable`, so `getContentQuads`,
+  `getBoxModel`, `resolveNode` and `setFileInputFiles` were all silently unavailable.
+- **Still open:** downloads (`Browser.setDownloadBehavior`, `Page.downloadWillBegin`,
+  `downloadList` / `waitForDownload`) and drag-drop drop-zones (shares the drag item, #13 below).
 
 ---
 
@@ -77,7 +94,7 @@ does and Yuki does not. Ordered by how often it bites a real task.
 |---|-----|-------|----------------|-----------|
 | 10 | **iframes** | `axTree` calls `Accessibility.getFullAXTree` on the tab target, so it is **main frame only**. No `contentDocument` walk, no per-frame sessions. | Stripe checkouts, embedded editors, comment widgets, embedded video are invisible to every AX action. Biggest hole in the set. | ~½ day (same-process frames + OOPIF via `Target.setAutoAttach`) |
 | 11 | **Shadow DOM / web components** | no `pierce` anywhere; `document.querySelector` stops at a shadow boundary | AX clicks can work (backendNodeId + quads) while `click`/`fill`/`text`/`html` silently miss — inconsistent and confusing to debug | ~2h (deep-query helper walking open shadow roots) |
-| 12 | **Click hit-testing / actionability** | `axClick` scrolls into view and dispatches at the quad centre | a cookie banner or sticky header over that point eats the click **silently**; no visible/stable/enabled/receives-events retry loop | ~1h (`elementFromPoint` check + one re-resolve retry) |
+| 12 | **Click hit-testing / actionability** | ✅ `axClick` runs `AX_HIT_TEST_HELPER` first: actionability reasons (`display:none`, `visibility`, `opacity:0`, `:disabled`, `aria-hidden`, no box), then probes candidate points with `elementFromPoint` and clicks the first that resolves to the element (or a descendant), re-scrolling on up to 5 attempts | the refusal **names the covering element** (`covered by <div#hitOverlay.cookie-banner>`) and says to pass `force:true`; `pointer-events:none` targets click through with an explicit note instead of a false refusal | — |
 | 13 | **Drag & drop** | none | can't drag between elements or coords (Kanban boards, sliders, sortable lists, drop-zone uploads) | ~1h (`Input.dispatchMouseEvent` press/move/release sequence) |
 | 14 | **Response bodies / HAR** | `network` records requests only | can't inspect a JSON API reply or an XHR payload | ~1h (`Network.getResponseBody`, filter, `har` export) |
 | 15 | **Storage & cookies** | none | no `getCookies`/`setCookie`, no localStorage/sessionStorage read-write, no storageState save/restore for reusing a session | ~2h |
@@ -105,11 +122,15 @@ does and Yuki does not. Ordered by how often it bites a real task.
   (pure white) PNG. `axScreenshot` therefore captures the whole viewport and crops with
   `OffscreenCanvas` at `devicePixelRatio` scale.
 - **`Emulation.setDeviceMetricsOverride` sizes the widget in *device* pixels** for desktop
-  emulation (a 900×600 request yields an 818×545 CSS viewport at 1.1× DPR) but treats the
-  request as CSS pixels for mobile emulation. `setViewport` applies its best guess, measures
-  `innerWidth`/`innerHeight`, and corrects once (`achieved`/`matched`/`corrected`).
-  `clearDeviceMetricsOverride` does **not** restore the widget size, so `reset` re-applies the
-  size recorded before the first override.
+  emulation (a 900×600 request yields an 818×545 CSS viewport at 1.1× DPR), so desktop
+  requests are compensated by the display's DPR. The naive instinct for a narrow/"mobile"
+  layout is to pass `mobile: true` — but that flag also re-runs Chrome's *viewport-meta
+  fitting*, painting a `scale()` on the page, so a 390px ask reports ~704px. `setViewport`
+  therefore pins the narrow layout with `fixedLayout: true` (keeping `mobile: false`), which
+  treats width/height as exact CSS px. Either way it then measures `innerWidth`/`innerHeight`
+  and corrects once (`achieved`/`matched`/`corrected`). `clearDeviceMetricsOverride` does
+  **not** restore the widget size, so `reset` re-applies the size recorded before the first
+  override.
 - **Dialogs need `Page.enable`** (done in `ensureAttached`) and are captured from
   `Page.javascriptDialogOpening`. While a dialog is open the page's JS is blocked, so `waitFor`
   fails fast with a hint to call `handleDialog`.
@@ -126,11 +147,41 @@ does and Yuki does not. Ordered by how often it bites a real task.
 4. Drive it through `POST /api/browser-ext/cmd` on the dev server against
    `scripts/e2e-ax/features.html` (`node scripts/e2e-ax/serve.js` for the static page).
 
+> **Extension targeting:** the popup has a **Live (3210) / Dev (3211)** picker, so a browser
+> running the extension can be re-pointed at the dev server without touching the live one.
+> Pick Dev, reload the extension if `background.js` changed, then run the suite against 3211.
+> The toolbar icon goes orange while disconnected, which makes it obvious which browser is
+> wired to which server.
+
 ## Test harness
-- `scripts/e2e-ax/run-features.js [port]` — 83-check e2e suite for #8/#9 (needs the extension
-  connected to that port's server).
+- `scripts/e2e-ax/run-features.js [port]` — live e2e suite: #8/#9 plus the click hit-test,
+  select/option, autofill and upload/chooser sections (~168 checks; needs the extension
+  connected to that port's server). Dialogs and file choosers must run in a **focused** tab —
+  Chrome suppresses JS dialogs in background tabs and only opens the chooser UI for a visible
+  one (that cost a debugging detour).
 - `scripts/e2e-ax/check-format.js` — unit-checks the server-side `formatResult` for the new
   actions (no browser needed).
 - `scripts/e2e-ax/check-helper.js` — verifies the page-side helper template literals parse.
+- `scripts/e2e-ax/check-method-parity.js` — no browser needed: cross-checks the `ext_browser`
+  **enum** in `tools.ts`, the **dispatch switch** in `background.js`, and the **formatter**
+  cases in `browser-ext.ts`. Catches the silent drift bug this round had: an enum name
+  with no dispatch case (`detachAll` — the model could call it, the extension answered
+  "Unknown method").
+- `scripts/e2e-ax/preflight-helpers.js` — **run this first.** Renders `captureAxTree`
+  and every page-side helper against the *real* `features.html` over Playwright's CDP
+  session, using the same `DOM.resolveNode` → `Runtime.callFunctionOn` path the extension
+  uses. 50 checks, no extension or Yuki server needed, so a live-suite failure is
+  never a guessing game about Chrome's AX role/name spellings.
+- `scripts/e2e-ax/probe-axtree.js` — dumps the rendered AX tree (roles, names, `idx=`,
+  `option=`, `|selected`/`|disabled` markers) plus fixture geometry. Use it when an
+  e2e selector stops matching.
+- `scripts/e2e-ax/check-popup.js` — static wiring check: popup.html ids vs popup.js lookups
+  vs the commands background.js actually handles, plus icon files on disk.
+- `scripts/e2e-ax/verify-popup.js [port]` — loads `popup.html` + `popup.js` **verbatim** into a
+  page with a stateful fake `chrome.runtime`, then asserts the popup's DOM/CSS/state machine
+  (24 checks). It must open a **focused** tab: background tabs throttle their timers, so
+  popup.js's self-refresh never fires and the UI looks frozen (that cost a debugging detour).
 - `scripts/e2e-ax/png-sample.js` — PNG decoder/pixel sampler used to prove captures weren't blank.
 - `scripts/e2e-ax/editor.html`, `features.html`, `serve.js` — test pages + static server.
+- `scripts/make-off-icons.js` — regenerates the orange "not connected" toolbar icons
+  (`extension/icons/icon{16,32,48,128}-off.png`); run it after changing the base icons.

@@ -14,7 +14,12 @@ browser) and the Yuki server (Express + `ws`). Both sides implement against this
 - No chat/approval UI. Just transport + command dispatch.
 
 ## Transport
-- **Endpoint:** `ws://localhost:3210/ws/browser-ext`
+- **Endpoint:** `ws://localhost:3210/ws/browser-ext` (live) or `ws://localhost:3211/ws/browser-ext` (dev).
+  Which one is used is a **user setting in the extension popup** (Live / Dev / Custom…), persisted
+  in `chrome.storage.local` as `wsTarget` + `wsUrl`. The server never dictates the endpoint.
+  The popup is also a **Connect / Disconnect** switch: disconnecting closes the socket, releases
+  the debugger on every tab, and suppresses auto-reconnect until re-enabled. The toolbar icon
+  turns orange whenever the extension is not connected.
 - **Client = extension.** The extension is the WebSocket *client*; it connects, reconnects,
   and heartbeats. The **Yuki server** is the WS *server* for this endpoint (a dedicated
   `WebSocketServer`, separate from the main `/ws` chat endpoint).
@@ -79,6 +84,7 @@ All methods resolve to a `result` object unless noted. Errors return `ok:false`.
 | `closeTab` | `{ tabId? }` | `{ closed, tabId }` |
 | `attach` | `{ tabId? }` | `{ attached, tabId }` |
 | `detach` | `{ tabId? }` | `{ detached, tabId }` |
+| `detachAll` | `{}` | `{ detached, tabIds, count }` — releases the debugger from every tab this extension attached, and drops each tab's cached AX indices, armed file chooser and dialog bookkeeping |
 
 ### Navigation
 | method | params | result |
@@ -123,8 +129,13 @@ navigation — re-run `axTree` after the page changes.
 | method | params | result |
 | --- | --- | --- |
 | `axTree` | `{ tabId? }` | `{ tree, indexed }` — tree text with `idx=N` markers; `indexed` = count of actionable elements |
-| `axClick` | `{ elementIndex, x?, y?, button?='left', clickCount?=1 }` | `{ clicked, x, y, elementIndex, role, button, clickCount }` (`DOM.scrollIntoViewIfNeeded`+`DOM.getContentQuads`→center→`Input.dispatchMouseEvent`) |
-| `axSetValue` | `{ elementIndex, value }` | `{ set, elementIndex, role, value }` — in-page semantic setter via `DOM.resolveNode`+`Runtime.callFunctionOn(userGesture)`; handles checkbox/radio/select/text/contenteditable |
+| `axTree` | `{ tabId? }` | `{ tree, indexed }` — tree text with `idx=N` markers; option-role children also carry `option=N` (ordinal among option siblings) and `|selected` / `|disabled` markers |
+| `axClick` | `{ elementIndex, button?='left', clickCount?=1, force?, attempts?=3 }` | `{ clicked, x, y, elementIndex, role, button, clickCount, hitTested, attempts, forced?, pointerEventsNone?, obscured? }` — runs `AX_HIT_TEST_HELPER` first (actionability reasons + `elementFromPoint` candidate probing, re-scrolling up to 5 attempts), then clicks the point that resolves to the element. A blocked click **throws naming the covering element**; `force:true` clicks the point anyway. |
+| `axSetValue` | `{ elementIndex, value }` | `{ set, elementIndex, role, value, kind, option? }` — in-page semantic setter via `DOM.resolveNode`+`Runtime.callFunctionOn(userGesture)`; handles checkbox/radio/**select (incl. `<select multiple>` via an array or `"a, b"` string)**/text/textarea/contenteditable. `option` reports the option(s) that landed. |
+| `axSelectOption` | `{ elementIndex, optionIndex? \| option? \| value?, button?, clickCount? }` | `{ selected, elementIndex, role, option: { index, label, value, selectValue, multiple, selectedCount } }` — picks by ordinal, label or value; the AX node may itself be the `<option>`. Any failure lists `Available options: 0:"Apple"(value=apple) …`. ARIA widgets fall back to a trusted click and say what to click next. |
+| `axAutoFill` | `{ fields: [{ label \| name \| selector, value, optional? }] }` | `{ filled, total, fields: [{ field, ok, value, tag, readback, error? }], skipped }` — one round trip; resolves by `<label for>`, wrapping label, `aria-label(ledby)`, `name=`, `placeholder=`; sets each field with `AX_SET_VALUE_HELPER` injected verbatim, so autofill rules can never drift from `axSetValue`. |
+| `axUploadFiles` | `{ elementIndex \| selector, files: ["/abs/path"], clear? }` | `{ uploaded, label, requested, set, cleared?, multiple, accept, files, sizes, count, clamped?, warning? }` — `DOM.setFileInputFiles`. CDP fires `input`+`change` itself; a non-`multiple` input keeps only the first file (`clamped`); a path that does not exist lands with `size 0` and is surfaced as a `warning`; clearing the control uses the payload `['']` (`files: []` does nothing). |
+| `axFileChooser` | `{ action: 'arm' \| 'list' \| 'answer' \| 'clear', files?, clear?, tabId? }` | arm → `{ armed, note }`; list → `{ open: [{ backendNodeId, mode, frameId, openMs, stale }], armed, note }`; answer → `{ answered, mode, files, backendNodeId }`; clear → `{ cleared }` — `Page.setInterceptFileChooserDialog` + `Page.fileChooserOpened`. A pending chooser does **not** block the page and cannot be dismissed with Escape; `action:'clear'` releases it. |
 | `axType` | `{ text, elementIndex? }` | `{ typed, elementIndex, text }` — editor-aware trusted typing (`Input.dispatchKeyEvent`; `\\n`→`commands:["insertParagraph"]`, `\\t`→`["insertTab"]`) |
 | `axPressKey` | `{ key, elementIndex?, modifiers?=0, text? }` | `{ pressed, elementIndex, modifiers, inserted? }` — focuses element (if given) then key |
 | `axSelectText` | `{ elementIndex, text, prefix?, suffix?, selectionType?='text' }` | `{ selected, elementIndex, text, selectionType }` — `selectionType`: `text`\|`cursor_before`\|`cursor_after` |

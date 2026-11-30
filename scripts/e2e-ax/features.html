@@ -66,6 +66,61 @@ console.log(x);</code></pre>
   <div style="position:absolute;bottom:0;left:0;right:0;height:40px;background:#a00000"></div>
 </div>
 
+<!-- ---------- #6 select / autofill fixtures ------------------------------ -->
+<h2>Form</h2>
+<form id="signup">
+  <label for="f_name">Full name</label>
+  <input type="text" id="f_name" name="fullName">
+
+  <label for="f_fruit">Favourite fruit</label>
+  <select id="f_fruit">
+    <option value="apple">Apple</option>
+    <option value="banana">Banana</option>
+    <option value="cherry" disabled>Cherry</option>
+  </select>
+
+  <label for="f_langs">Languages</label>
+  <select id="f_langs" multiple>
+    <option value="ts">TypeScript</option>
+    <option value="rust">Rust</option>
+    <option value="go">Go</option>
+  </select>
+
+  <input type="checkbox" id="f_notify"><label for="f_notify">Notify</label>
+  <input type="text" id="f_city" placeholder="City">
+  <input type="text" id="f_aria" aria-label="Nickname">
+  <input type="text" id="f_ro" readonly value="locked">
+  <input type="text" id="f_dis" disabled value="nope">
+</form>
+
+<!-- ambiguous labels for autofill -->
+<label for="dupA">Dup label</label><input type="text" id="dupA">
+<label for="dupB">Dup label</label><input type="text" id="dupB">
+
+<!-- ---------- #7 upload fixtures ------------------------------------------ -->
+<h2>Uploads</h2>
+<label for="file1">Upload résumé</label>
+<input type="file" id="file1">
+<input type="file" id="file2" multiple>
+<input type="file" id="fileAcc" accept=".pdf,.png">
+<!-- a custom button that opens the chooser for a *visible* input -->
+<button id="proxyBtn" style="width:200px;height:44px">Choose a file</button>
+<!-- hidden input proxied by that button (set directly, never clicked) -->
+<input type="file" id="hiddenFile" style="display:none">
+
+<!-- ---------- click hit-test fixtures -------------------------------------
+     Document-flow + absolute positioning (NOT fixed) keeps these out of the
+     stitched fullPage/screenshot checks while still giving stable geometry:
+     the overlay is transparent (paints nothing) but swallows clicks inside
+     its box, so #blockedBtn under it must be reported as not clickable. -->
+<h2>Click targets</h2>
+<div id="hitStage" style="position:relative;height:220px;margin:8px 0;background:#fbfbfb">
+  <button id="blockedBtn" style="position:absolute;top:20px;left:20px;width:200px;height:44px;z-index:5">Blocked button</button>
+  <button id="freeBtn" style="position:absolute;top:120px;left:400px;width:200px;height:44px;z-index:5">Free button</button>
+  <button id="peBtn" style="position:absolute;top:120px;left:400px;transform:translateX(240px);width:200px;height:44px;z-index:5;pointer-events:none">Pointer-events none</button>
+  <div id="hitOverlay" style="position:absolute;top:0;left:0;width:320px;height:150px;z-index:70;cursor:pointer" title="cookie banner"></div>
+</div>
+
 <div class="status" id="status">ready</div>
 
 <script>
@@ -98,6 +153,44 @@ console.log(x);</code></pre>
     setTimeout(function () { window.__results.prompt = prompt(msg, def); }, delay || 250);
     return 'scheduled';
   };
+
+  // --- uploads -------------------------------------------------------------
+  // A custom "Choose file" button: clicking it programmatically opens the
+  // file chooser for a *visible* input, exactly like Shopify/Dropbox UIs.
+  window.__uploadEvents = [];
+  window.__chooserCount = 0;
+  ['file1', 'hiddenFile'].forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener('input', function () { window.__uploadEvents.push('input:' + id); });
+    el.addEventListener('change', function () {
+      window.__uploadEvents.push('change:' + id);
+      var f = el.files && el.files[0];
+      window.__uploadNames = (window.__uploadNames || []).concat(f ? f.name : '(none)');
+    });
+  });
+  document.getElementById('proxyBtn').addEventListener('click', function () {
+    window.__chooserCount++;
+    document.getElementById('file1').click();   // opens the file chooser
+  });
+  // Upload drop-zone (drag & drop target) for a future item.
+  window.__dropFiles = [];
+  var drop = document.getElementById('proxyBtn');
+  drop.addEventListener('drop', function (e) { e.preventDefault(); });
+
+  // --- click hit-test target bookkeeping -----------------------------------
+  window.__clicks = [];
+  ['freeBtn', 'blockedBtn', 'peBtn'].forEach(function (id) {
+    document.getElementById(id).addEventListener('click', function () { window.__clicks.push(id); });
+  });
+  document.getElementById('hitOverlay').addEventListener('click', function () { window.__clicks.push('overlay'); });
+  // Authoritative record of which element actually *received* each click,
+  // independent of which handlers are attached: a capture listener on document
+  // sees e.target before any bubbling happens.
+  window.__targets = [];
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    window.__targets.push(t.id || (t.tagName ? String(t.tagName).toLowerCase() : '?'));
+  }, true);
 </script>
 </body>
 </html>

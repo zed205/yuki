@@ -2,9 +2,13 @@
  * Yuki Browser Control — background service worker (MV3).
  *
  * Runs in ANY Chromium browser (Chrome / Edge / Brave / ...). Opens a WebSocket
- * to the local Yuki server (ws://localhost:3210/ws/browser-ext) and lets the
- * server drive this browser via the Chrome DevTools Protocol (chrome.debugger)
- * plus chrome.tabs for tab management.
+ * to the local Yuki server (live: ws://localhost:3210, dev: ws://localhost:3211)
+ * and lets the server drive this browser via the Chrome DevTools Protocol
+ * (chrome.debugger) plus chrome.tabs for tab management.
+ *
+ * Which server to talk to, and whether to connect at all, are user settings
+ * exposed in the extension popup (Live / Dev, Connect / Disconnect). The toolbar
+ * icon turns orange whenever this extension is not connected.
  *
  * Implements the protocol described in PROTOCOL.md (same directory).
  *
@@ -14,20 +18,28 @@
 'use strict';
 
 const CONFIG = {
-  defaultWsUrl: 'ws://localhost:3210/ws/browser-ext',
+  // Two named endpoints. The popup switches between them.
+  liveWsUrl: 'ws://localhost:3210/ws/browser-ext',
+  devWsUrl: 'ws://localhost:3211/ws/browser-ext',
   protocol: 1,
-  version: '1.0.0',
+  version: '1.0.2',
   reconnectBaseMs: 1000,
   reconnectMaxMs: 15000,
   heartbeatMs: 15000,
   heartbeatCheckMs: 5000,
   keepaliveAlarmMinutes: 0.5, // 30s (Chrome clamps periodic alarms to >= 30s)
+  iconOn: { 16: 'icons/icon16.png', 32: 'icons/icon32.png', 48: 'icons/icon48.png', 128: 'icons/icon128.png' },
+  iconOff: { 16: 'icons/icon16-off.png', 32: 'icons/icon32-off.png', 48: 'icons/icon48-off.png', 128: 'icons/icon128-off.png' },
 };
 
 // ---- module state ----------------------------------------------------------
 let ws = null;
-let wsUrl = CONFIG.defaultWsUrl;
+let wsUrl = CONFIG.liveWsUrl;
+let target = 'live';      // 'live' | 'dev' | 'custom'
+let enabled = true;       // user connect/disconnect toggle
+let connectedIconShown = null; // which icon state we last painted
 let browserId = null;
+
 let connecting = false;
 let reconnectAttempt = 0;
 let lastMessageAt = 0;
@@ -67,6 +79,11 @@ const AX_ACTIONABLE_ROLES = new Set([
 const AX_SETTABLE_ROLES = new Set([
   'textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'checkbox',
   'radio', 'switch', 'menuitemcheckbox', 'menuitemradio',
+  // Chrome exposes a <select multiple> as role=listbox (a plain <select> is
+  // combobox), and a custom dropdown as menu — all of them are settable by
+  // AX_SET_VALUE_HELPER, which picks the option(s) by value/label. Without
+  // these the multi-select path was rejected before it could even run.
+  'listbox', 'menu',
 ]);
 
 // ---- tiny helpers ----------------------------------------------------------
@@ -99,11 +116,15 @@ async function getBrowserId() {
 
 async function getWsUrl() {
   try {
-    const res = await chrome.storage.local.get('wsUrl');
+    const res = await chrome.storage.local.get(['wsTarget', 'wsUrl']);
+    if (res && res.wsTarget && typeof res.wsTarget === 'string') target = res.wsTarget;
     if (res && res.wsUrl && typeof res.wsUrl === 'string' && res.wsUrl.length) wsUrl = res.wsUrl;
-  } catch { /* keep default */ }
+  } catch { /* keep in-memory defaults */ }
+  // target is the source of truth; a stored wsUrl only matters for 'custom'.
+  if (target === 'dev' || target === 'live') wsUrl = urlForTarget(target);
   return wsUrl;
 }
+
 
 async function getActiveTabId() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -117,8 +138,33 @@ async function resolveTabId(tabId) {
   return id;
 }
 
+// ---- toolbar icon ----------------------------------------------------------
+function isConnected() { return !!(ws && ws.readyState === WebSocket.OPEN); }
+
+async function paintIcon() {
+  const on = isConnected();
+  const key = String(on) + '|' + (enabled ? 'on' : 'off');
+  if (key === connectedIconShown) return;
+  connectedIconShown = key;
+  const set = on ? CONFIG.iconOn : CONFIG.iconOff;
+  try {
+    await chrome.action.setIcon({
+      path: { 16: set[16], 32: set[32], 48: set[48], 128: set[128] },
+    });
+  } catch { /* off-variant files missing in an older load - keep the manifest icon */
+    try { await chrome.action.setIcon({}); } catch { /* ignore */ }
+  }
+  const title = on
+    ? 'Yuki Browser Control \u2E7E connected'
+    : enabled
+      ? 'Yuki Browser Control \u2E7E not connected'
+      : 'Yuki Browser Control \u2E7E disconnected';
+  try { await chrome.action.setTitle({ title }); } catch { /* ignore */ }
+}
+
 // ---- connection lifecycle --------------------------------------------------
 async function connect() {
+  if (!enabled) return;
   if (connecting) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   connecting = true;
@@ -145,6 +191,7 @@ async function connect() {
       payload: { browserId: id, browser: navigator.userAgent, protocol: CONFIG.protocol, version: CONFIG.version, activeTabId },
     });
     startHeartbeat();
+    paintIcon();
   };
 
   socket.onmessage = (e) => {
@@ -156,15 +203,18 @@ async function connect() {
     connecting = false;
     stopHeartbeat();
     // reset cached attach state on a full reconnect (browser may have restarted)
+    paintIcon();
     scheduleReconnect();
   };
 
   socket.onerror = () => {
     try { socket.close(); } catch { /* ignore */ }
+    paintIcon();
   };
 }
 
 function scheduleReconnect() {
+  if (!enabled) return;
   if (reconnectTimer) return;
   const delay = Math.min(CONFIG.reconnectBaseMs * Math.pow(2, reconnectAttempt), CONFIG.reconnectMaxMs);
   reconnectAttempt += 1;
@@ -185,6 +235,64 @@ function startHeartbeat() {
 
 function stopHeartbeat() {
   if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+}
+
+// ---- user settings (popup-driven) ------------------------------------------
+/**
+ * Resolve the endpoint for a named target. CONFIG keys are `liveWsUrl` / `devWsUrl`,
+ * NOT `CONFIG.live` / `CONFIG.dev`: indexing CONFIG with the bare target name yields
+ * undefined, and the WebSocket then silently never opens - which is exactly how the
+ * Live/Dev picker came across as "broken" (verified with scripts/e2e-ax/spike6-host.js:
+ * setTarget('dev') never lands a socket, setWsUrl with the same URL does).
+ */
+function urlForTarget(name) {
+  if (name === 'dev') return CONFIG.devWsUrl;
+  if (name === 'live') return CONFIG.liveWsUrl;
+  return wsUrl; // custom
+}
+
+async function setEnabled(on) {
+  enabled = !!on;
+  try {
+    await chrome.storage.local.set({
+      enabled,
+      wsTarget: target,
+      wsUrl: target === 'custom' ? wsUrl : urlForTarget(target),
+    });
+  } catch { /* ignore */ }
+  if (!enabled) {
+    // Disconnect: drop the debugger from every tab we attached, close the socket,
+    // and stop trying to reconnect until the user turns it back on.
+    stopHeartbeat();
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    connecting = false;
+    try {
+      await detachAll();
+    } catch { /* ignore */ }
+    try { if (ws) ws.close(); } catch { /* ignore */ }
+    ws = null;
+    reconnectAttempt = 0;
+  } else {
+    reconnectAttempt = 0;
+    connect();
+  }
+  paintIcon();
+}
+
+async function setTarget(name, customUrl) {
+  if (name !== 'live' && name !== 'dev' && name !== 'custom') return;
+  target = name;
+  wsUrl = name === 'custom' ? String(customUrl || '') : urlForTarget(name);
+  try { await chrome.storage.local.set({ wsTarget: target, wsUrl }); } catch { /* ignore */ }
+  // Re-point the socket at the newly selected server.
+  stopHeartbeat();
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  connecting = false;
+  try { if (ws) ws.close(); } catch { /* ignore */ }
+  ws = null;
+  reconnectAttempt = 0;
+  if (enabled) connect();
+  paintIcon();
 }
 
 // ---- CDP helper ------------------------------------------------------------
@@ -214,7 +322,10 @@ async function ensureAttached(tabId) {
       } catch (e) { reject(e); }
     });
     // Enable the domains we rely on for monitoring + input. Best-effort.
-    for (const m of ['Runtime.enable', 'Page.enable', 'Network.enable']) {
+    // DOM.enable is required by DOM.getContentQuads / getBoxModel /
+    // resolveNode / setFileInputFiles; it used to be missing, which silently
+    // pushed axClick's click-point maths into its "no quads" fallback.
+    for (const m of ['Runtime.enable', 'Page.enable', 'Network.enable', 'DOM.enable']) {
       try { await cdp(tabId, m, {}); } catch { /* ignore */ }
     }
   }
@@ -223,6 +334,11 @@ async function ensureAttached(tabId) {
 
 function detachTab(tabId) {
   attachedTabs.delete(tabId);
+  // Any cached AX indices, armed file choosers or dialog bookkeeping for this
+  // tab are meaningless once the debugger is gone.
+  axByTab.delete(tabId);
+  chooserArmed.delete(tabId);
+  choosersByTab.delete(tabId);
   return new Promise((resolve) => {
     try {
       chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; resolve(); });
@@ -230,8 +346,8 @@ function detachTab(tabId) {
   });
 }
 
-function detachAll() {
-  for (const t of Array.from(attachedTabs)) detachTab(t);
+async function detachAll() {
+  await Promise.all(Array.from(attachedTabs).map((t) => detachTab(t)));
 }
 
 // CDP key resolution (name -> key/code/virtual keycode)
@@ -271,6 +387,11 @@ function focusExpr(selector) {
 // ---- command implementations ----------------------------------------------
 async function statusCmd() {
   const tabs = await chrome.tabs.query({});
+  const armed = [];
+  for (const tid of chooserArmed) {
+    const list = choosersByTab.get(tid) || [];
+    if (list.length) armed.push({ tabId: tid, open: list.length });
+  }
   return {
     connected: true,
     browserId: await getBrowserId(),
@@ -281,6 +402,7 @@ async function statusCmd() {
     attachedTabs: Array.from(attachedTabs),
     session: sessionName || null,
     openDialogs: Array.from(dialogsByTab.keys()),
+    fileChoosers: armed.length ? armed : undefined,
   };
 }
 
@@ -394,6 +516,18 @@ async function detachCmd(p) {
   if (tabId == null) throw new Error('No active tab to detach');
   await detachTab(tabId);
   return { detached: true, tabId };
+}
+
+/**
+ * Release the debugger from every tab this extension attached. Exposed because
+ * `detachAll` is in the tool enum - the model needs a way to drop the "being
+ * controlled by automated test software" banner from all tabs at once instead of
+ * guessing which ones are still attached.
+ */
+async function detachAllCmd(p) {
+  const tabs = Array.from(attachedTabs);
+  await detachAll();
+  return { detached: true, tabIds: tabs, count: tabs.length };
 }
 
 async function waitForTabComplete(tabId, timeoutMs) {
@@ -832,17 +966,34 @@ async function setViewportCmd(p) {
 
   const dsf = Number(p.deviceScaleFactor) > 0 ? Number(p.deviceScaleFactor) : 1;
   const mobile = p.mobile === true;
-  // Desktop emulation sizes the widget in device pixels (so the CSS viewport is
-  // request/DPR); mobile emulation takes the request as the CSS viewport. Rather
-  // than trust that rule, apply, measure, and correct once.
-  let reqW = Math.round(width * (mobile ? 1 : base.dpr));
-  let reqH = Math.round(height * (mobile ? 1 : base.dpr));
+  // How to ask for a CSS viewport. Desktop emulation sizes the widget in *device*
+  // pixels, so the CSS size comes out request/DPR — we compensate by the display's
+  // DPR. Mobile emulation is different: Chrome's "mobile: true" flag re-runs meta-
+  // viewport fitting and paints a scale() on the page (so 390 asked becomes ~704
+  // reported with devicePixelRatio 1.8 — exactly what the live suite saw). Playwright
+  // does NOT use that flag for a real desktop tab; it pins the layout viewport with
+  // `fixedLayout: true`, declares a screen size, and sets orientation separately.
+  // We mirror that: fixedLayout gives width/height as exact CSS px, so no DPR
+  // compensation is needed on the mobile path.
+  let reqW = mobile ? Math.round(width) : Math.round(width * base.dpr);
+  let reqH = mobile ? Math.round(height) : Math.round(height * base.dpr);
+  // This Chrome build treats `mobile` as a mandatory positional param on
+  // setDeviceMetricsOverride, so it must always be present. "Narrow/mobile" is
+  // expressed with `fixedLayout: true` (pins the CSS layout viewport to width/
+  // height) while keeping mobile:false, which avoids the meta-viewport auto-
+  // fit/scale the mobile flag triggers.
   const build = () => {
-    const o = { width: reqW, height: reqH, deviceScaleFactor: dsf, mobile };
-    if (mobile) o.screenOrientation = { type: 'portraitPrimary', angle: 0 };
+    const o = { width: reqW, height: reqH, deviceScaleFactor: dsf, mobile: false };
+    if (mobile) o.fixedLayout = true;
     return o;
   };
   await cdp(tabId, 'Emulation.setDeviceMetricsOverride', build());
+  if (mobile) {
+    // Declare the physical screen so mobile layout has something to lay out into,
+    // and pin portrait orientation. Best-effort: older Chrome may reject these.
+    try { await cdp(tabId, 'Page.setScreenSizeOverride', { width, height }); } catch { /* older Chrome */ }
+    try { await cdp(tabId, 'Emulation.setOrientationOverride', { angle: width > height ? 90 : 0 }); } catch { /* older Chrome */ }
+  }
 
   let actual = await measureViewport(tabId);
   let corrected = false;
@@ -891,6 +1042,17 @@ function axNodeProperty(node, name) {
   return p && p.value ? p.value.value : undefined;
 }
 
+/**
+ * Read an AX boolean property. Chrome sends AXValue{type:'boolean',value:true}
+ * for selected/checked/disabled (NOT the string 'true'), so a '=== "true"'
+ * comparison silently never matched on a real browser - the e2e probe caught
+ * this. Strings still show up in synthetic trees, so accept both.
+ */
+function axBoolProperty(node, name) {
+  const v = axNodeProperty(node, name);
+  return v === true || v === 'true';
+}
+
 function axNodeActionable(node) {
   if (node.ignored) return false;
   const role = node.role && node.role.value;
@@ -898,7 +1060,7 @@ function axNodeActionable(node) {
   if (AX_ACTIONABLE_ROLES.has(role)) return true;
   // contenteditable regions expose an "editable" property.
   const editable = axNodeProperty(node, 'editable');
-  if (editable != null && editable !== 'false') return true;
+  if (editable != null && editable !== false && editable !== 'false') return true;
   return false;
 }
 
@@ -906,7 +1068,7 @@ function axNodeValueSettable(node) {
   const role = node.role && node.role.value;
   if (AX_SETTABLE_ROLES.has(role)) return true;
   const editable = axNodeProperty(node, 'editable');
-  if (editable != null && editable !== 'false') return true;
+  if (editable != null && editable !== false && editable !== 'false') return true;
   return false;
 }
 
@@ -920,7 +1082,11 @@ function captureAxTree(nodes, url) {
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const byIndex = new Map();
   let out = '';
-  const walk = (node, depth) => {
+  // optOrdinal is assigned while walking siblings, so it is the option's position
+  // among the option-role children of its AX parent (native <select> nests its
+  // options under a MenuListPopup node, so parentId alone is not enough).
+  const OPTION_ROLES = new Set(['option', 'menuitemradio', 'menuitemcheckbox']);
+  const walk = (node, depth, optOrdinal) => {
     if (out.length > 60000) { out += '...\n'; return; }
     const role = (node.role && node.role.value) || 'node';
     const name = ((node.name && node.name.value) || '').trim();
@@ -933,15 +1099,24 @@ function captureAxTree(nodes, url) {
         backendNodeId: node.backendDOMNodeId,
         role,
         isValueSettable: axNodeValueSettable(node),
-        isEditable: axNodeProperty(node, 'editable') != null && axNodeProperty(node, 'editable') !== 'false',
+        isEditable: axNodeProperty(node, 'editable') != null && axNodeProperty(node, 'editable') !== false && axNodeProperty(node, 'editable') !== 'false',
         name,
+        optOrdinal: optOrdinal == null ? null : optOrdinal,
       });
       line += '  \u269Fidx=' + index;
+      if (optOrdinal != null) line += ' option=' + optOrdinal;
+      // Surface the current selection so the model can confirm it took, and
+      // say which options cannot be picked at all.
+      if (axBoolProperty(node, 'selected') || axBoolProperty(node, 'checked')) line += ' |selected';
+      if (axBoolProperty(node, 'disabled')) line += ' |disabled';
     }
     out += line + '\n';
+    let seen = 0;
     for (const cid of (node.childIds || [])) {
       const c = byId.get(cid);
-      if (c) walk(c, depth + 1);
+      if (!c) continue;
+      const cRole = (c.role && c.role.value) || 'node';
+      walk(c, depth + 1, OPTION_ROLES.has(cRole) ? seen++ : null);
     }
   };
   const root = nodes.find((n) => n.rootId === n.nodeId) || nodes[0];
@@ -1031,57 +1206,275 @@ const AX_FOCUS_HELPER = `function(argument){
 
 // ---- AX actions ------------------------------------------------------------
 
+async function dispatchClickAt(tabId, x, y, opts) {
+  const button = (opts && opts.button) || 'left';
+  const clickCount = Math.max(1, (opts && opts.clickCount) || 1);
+  const rx = Math.round(x), ry = Math.round(y);
+  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: rx, y: ry, button: 'none', pointerType: 'mouse' });
+  for (let i = 0; i < clickCount; i++) {
+    const cc = i + 1;
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: rx, y: ry, button, clickCount: cc, pointerType: 'mouse' });
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: rx, y: ry, button, clickCount: cc, pointerType: 'mouse' });
+    if (i < clickCount - 1) await sleep(80);
+  }
+  return { x: rx, y: ry };
+}
+
+/**
+ * Page-side actionability check + hit test, run with `this` bound to the AX
+ * node. Mirrors Playwright's "element is obscured" diagnostics: it validates
+ * the box, then probes candidate points with elementFromPoint and keeps the
+ * first one that resolves to the element itself (or one of its descendants).
+ * boxFrom: quads/boxModel (CDP) and getBoundingClientRect agree — both are
+ * viewport-relative — so either source is safe here.
+ */
+const AX_HIT_TEST_HELPER = `function(argument){
+  var o = argument || {};
+  var el = this instanceof Element ? this : this.parentElement;
+  if (this.isConnected === false || (!el) || el.isConnected === false) throw new Error("Element is no longer connected");
+  if (!el.getBoundingClientRect) throw new Error("Element has no box to click (text or comment node)");
+  var cs = window.getComputedStyle(el);
+  var reasons = [];
+  if (cs.display === 'none') reasons.push("display:none");
+  if (cs.visibility === 'hidden' || cs.visibility === 'collapse') reasons.push("visibility:" + cs.visibility);
+  if (cs.opacity === '0') reasons.push("opacity:0");
+  if (typeof el.matches === "function" && el.matches(":disabled")) reasons.push("disabled");
+  if (typeof el.getAttribute === "function" && el.getAttribute("aria-hidden") === "true") reasons.push("aria-hidden");
+  try { el.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {}
+  var r = el.getBoundingClientRect();
+  var box = { x: r.left, y: r.top, width: r.width, height: r.height };
+  if (r.width < 1 || r.height < 1) reasons.push("no visible box (" + Math.round(r.width) + "x" + Math.round(r.height) + ")");
+  var vw = window.innerWidth, vh = window.innerHeight;
+  // Candidate points: center first, then a widening grid inside the box.
+  var cands = [[0.5, 0.5]];
+  var offs = [[0.5,0.25],[0.5,0.75],[0.25,0.5],[0.75,0.5],[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75],[0.5,0.1],[0.5,0.9]];
+  for (var k = 0; k < offs.length; k++) cands.push(offs[k]);
+  var blocker = null;
+  var tried = 0;
+  for (var i = 0; i < cands.length; i++) {
+    var px = box.x + box.width * cands[i][0];
+    var py = box.y + box.height * cands[i][1];
+    if (px < 0 || py < 0 || px > vw || py > vh) continue;
+    tried++;
+    var hit = document.elementFromPoint(Math.round(px), Math.round(py));
+    if (!hit) continue;
+    if (hit === el || el.contains(hit)) {
+      return { ready: true, x: px, y: py, box: box, tried: tried, reasons: reasons, blocker: null };
+    }
+    if (!blocker) {
+      blocker = {
+        tag: hit.tagName ? String(hit.tagName).toLowerCase() : "",
+        id: hit.id || "",
+        cls: (typeof hit.className === "string" ? hit.className : "").slice(0, 80),
+        text: (hit.innerText || hit.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 60),
+        coversTarget: (typeof hit.contains === "function" && hit.contains(el)) || false
+      };
+    }
+  }
+  var pe = cs.pointerEvents;
+  if (pe === 'none') {
+    // The element is click-through by design: the event lands underneath it,
+    // which is what a real user's click would do too.
+    return { ready: true, x: box.x + box.width / 2, y: box.y + box.height / 2, box: box, tried: tried, reasons: reasons, blocker: null, pointerEventsNone: true };
+  }
+  return { ready: false, x: box.x + box.width / 2, y: box.y + box.height / 2, box: box, tried: tried, reasons: reasons, blocker: blocker };
+}`;
+
 async function axClickCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   const t = await axTarget(tabId, p.elementIndex);
-  const backendNodeId = t.backendNodeId;
 
-  // Scroll the node into view, then compute its viewport center from quads.
-  let x, y;
-  try { await cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }); } catch { /* continue */ }
-  try {
-    const quadsRes = await cdp(tabId, 'DOM.getContentQuads', { backendNodeId });
-    const q = quadsRes && quadsRes.quads && quadsRes.quads[0];
-    if (q && q.length >= 8) {
-      x = Math.round((q[0] + q[2] + q[4] + q[6]) / 4);
-      y = Math.round((q[1] + q[3] + q[5] + q[7]) / 4);
+  // Retries give transient overlays (tooltips, cookie banners, animations) a
+  // chance to move or disappear; the helper re-scrolls and re-measures each pass.
+  const attempts = Math.min(5, Math.max(1, p.force ? 1 : (p.attempts || 3)));
+  let check = null;
+  for (let i = 0; i < attempts; i++) {
+    check = await callFunctionOn(tabId, t, AX_HIT_TEST_HELPER, null);
+    if (check && check.ready) break;
+    if (i < attempts - 1) await sleep(150);
+  }
+  if (!check) throw new Error('Hit test failed for accessibility element ' + p.elementIndex);
+
+  if (!check.ready && !p.force) {
+    const b = check.blocker;
+    const why = (check.reasons && check.reasons.length) ? check.reasons.join(', ') : '';
+    if (b) {
+      const desc = '<' + (b.tag || 'element') + '>' + (b.id ? '#' + b.id : '') + (b.cls ? '.' + b.cls.split(/\s+/)[0] : '') + (b.text ? ' "' + b.text + '"' : '');
+      throw new Error('AX element ' + p.elementIndex + ' is not clickable: it is covered by ' + desc +
+        (b.coversTarget ? ' (an ancestor of the target)' : '') +
+        '. ' + (why ? 'Other notes: ' + why + '. ' : '') +
+        'Scroll it out from under the overlay first (axTree + axClick on the right spot), or pass force:true to click this point anyway.');
     }
-  } catch { /* fall through to box model */ }
-  if (x == null) {
-    try {
-      const box = await cdp(tabId, 'DOM.getBoxModel', { backendNodeId });
-      const b = box && box.model && box.model.border;
-      if (b && b.length >= 8) {
-        x = Math.round((b[0] + b[2] + b[4] + b[6]) / 4);
-        y = Math.round((b[1] + b[3] + b[5] + b[7]) / 4);
-      }
-    } catch { /* ignore */ }
+    throw new Error('AX element ' + p.elementIndex + ' is not clickable' + (why ? ': ' + why : '') + ' (pass force:true to click anyway)');
   }
-  if (x == null) throw new Error('Could not determine a click point for accessibility element ' + p.elementIndex);
 
-  const button = p.button || 'left';
-  const clickCount = Math.max(1, p.clickCount || 1);
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', pointerType: 'mouse' });
-  for (let i = 0; i < clickCount; i++) {
-    const cc = i + 1;
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: cc, pointerType: 'mouse' });
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: cc, pointerType: 'mouse' });
-    if (i < clickCount - 1) await sleep(80);
-  }
-  return { clicked: true, x, y, elementIndex: p.elementIndex, role: t.role, button, clickCount };
+  const point = await dispatchClickAt(tabId, check.x, check.y, { button: p.button, clickCount: p.clickCount });
+  return {
+    clicked: true,
+    x: point.x, y: point.y,
+    elementIndex: p.elementIndex,
+    role: t.role,
+    button: p.button || 'left',
+    clickCount: Math.max(1, p.clickCount || 1),
+    hitTested: true,
+    attempts: attempts,
+    forced: !!p.force || undefined,
+    pointerEventsNone: check.pointerEventsNone || undefined,
+    obscured: check.ready ? (check.blocker ? 'partial' : undefined) : undefined,
+  };
 }
 
 async function axSetValueCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   const t = await axTarget(tabId, p.elementIndex);
-  if (t.isValueSettable === false) {
+  if (t.isValueSettable === false && t.role !== 'option') {
     throw new Error('Accessibility element ' + p.elementIndex + ' (' + (t.role || 'node') + ') has no settable value');
   }
-  await callFunctionOn(tabId, t, AX_SET_VALUE_HELPER, { value: p.value });
-  return { set: true, elementIndex: p.elementIndex, role: t.role, value: p.value };
+  const arg = {
+    value: p.value,
+    optionIndex: p.optionIndex == null ? null : p.optionIndex,
+    option: p.option == null ? null : String(p.option),
+  };
+  const res = await callFunctionOn(tabId, t, AX_SET_VALUE_HELPER, arg);
+  return {
+    set: true,
+    elementIndex: p.elementIndex,
+    role: t.role,
+    value: p.value,
+    // The helper reports what actually landed (which option, and how many are
+    // selected on a multi-select) so a mis-pick is visible immediately.
+    option: res && typeof res === 'object' && res.kind === 'option' ? res : undefined,
+    kind: res && typeof res === 'object' ? res.kind : undefined,
+  };
 }
+
+/**
+ * Pick an <option> on an AX-indexed control and report what got selected.
+ * Works three ways, in this preference order:
+ *   1. the AX element *is* an <option> (role="option" is actionable in axTree)
+ *   2. an explicit optionIndex / option label / option value on a <select>
+ *   3. an ARIA combobox/listbox: click the trigger, then click the option node
+ * On a miss, the error lists the available options so the model can retry
+ * with a real one instead of guessing again.
+ */
+async function axSelectOptionCmd(p) {
+  const tabId = await resolveTabId(p.tabId);
+  await ensureAttached(tabId);
+  const t = await axTarget(tabId, p.elementIndex);
+  const arg = {
+    optionIndex: p.optionIndex == null ? null : p.optionIndex,
+    option: p.option == null ? null : String(p.option),
+    value: p.value == null ? null : p.value,
+  };
+  let res;
+  try {
+    res = await callFunctionOn(tabId, t, AX_SELECT_OPTION_HELPER, arg);
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    // ARIA widgets only respond to trusted clicks. If the AX node is an ARIA
+    // option, click it directly (its own index); if it is the trigger, click
+    // the trigger so the widget opens, and tell the model to click the option
+    // index next.
+    if (/ARIA combobox\/listbox|ARIA option/i.test(msg)) {
+      const check = await callFunctionOn(tabId, t, AX_HIT_TEST_HELPER, null);
+      if (!check || !check.ready) throw e;
+      const at = await dispatchClickAt(tabId, check.x, check.y, { button: p.button, clickCount: p.clickCount });
+      return {
+        selected: true,
+        aria: true,
+        elementIndex: p.elementIndex,
+        role: t.role,
+        clicked: true,
+        at: { x: at.x, y: at.y },
+        note: /ARIA option/i.test(msg)
+          ? 'Clicked the ARIA option itself (trusted click). If the control was collapsed, click its trigger first, then retry here.'
+          : 'Clicked the ARIA control to open it. Now axTree and axClick the option you want.',
+      };
+    }
+    throw e;
+  }
+  return { selected: true, elementIndex: p.elementIndex, role: t.role, option: res };
+}
+
+const AX_SELECT_OPTION_HELPER = `function(argument){
+  var o = argument || {};
+  var self = this;
+  if (!self.isConnected) throw new Error("Element is no longer connected");
+  var pick = function(sel, want) {
+    var opts = Array.from(sel.options);
+    var opt = null;
+    if (want.index != null && want.index !== false) {
+      if (want.index < 0 || want.index >= opts.length) throw new Error("Option index " + want.index + " is out of range (" + opts.length + " options). " + describe(opts));
+      opt = opts[want.index];
+    } else if (want.label != null && want.label !== false) {
+      var lab = String(want.label);
+      var byLabel = opts.filter(function (x) { return (x.text || x.label || "").trim() === lab || (x.label || "").trim() === lab; });
+      if (byLabel.length === 0) throw new Error("No option matches \\"" + lab + "\\". " + describe(opts));
+      if (byLabel.length > 1) throw new Error("Option label \\"" + lab + "\\" is ambiguous (" + byLabel.length + " matches). Use optionIndex. " + describe(opts));
+      opt = byLabel[0];
+    } else if (want.value != null && want.value !== false) {
+      var v = String(want.value);
+      var byVal = opts.filter(function (x) { return x.value === v; });
+      if (byVal.length !== 1) throw new Error("Option value \\"" + v + "\\" " + (byVal.length ? "is ambiguous" : "not found") + ". " + describe(opts));
+      opt = byVal[0];
+    }
+    if (!opt) {
+      // On a multiple-select the intended action is usually to set a SET of
+      // options, so say so — the model can switch to axSetValue with an array
+      // instead of guessing an optionIndex again.
+      throw new Error("axSelectOption needs optionIndex, option (label) or value" +
+        (sel.multiple ? " (this is a multi-select: use axSetValue with an array to set many options, or pass one optionIndex)" : "") +
+        ". " + describe(opts));
+    }
+    if (opt.disabled) throw new Error("Option \\"" + (opt.text || opt.label || "") + "\\" is disabled. " + describe(opts));
+    return { opt: opt, opts: opts };
+  };
+  function describe(opts) {
+    return "Available options: " + opts.map(function (x, i) { return i + ":\\"" + ((x.text || x.label || "").trim()) + "\\"(value=" + x.value + (x.disabled ? ",disabled" : "") + ")"; }).join(" ");
+  }
+  var sset = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, "selected").set;
+  if (!sset) throw new Error("native selected setter unavailable");
+
+  // 1) the AX element is itself an <option>
+  if (self instanceof HTMLOptionElement) {
+    var host = self.closest ? self.closest("select") : null;
+    if (!host) throw new Error("Option is not inside a <select> (ARIA option? click the option element instead)");
+    sset.call(self, true);
+    if (!host.isConnected || Array.from(host.selectedOptions).indexOf(self) === -1) throw new Error("Select did not retain the requested option");
+    self.dispatchEvent(new Event("change", { bubbles: true }));
+    return { kind: "option", index: Array.prototype.indexOf.call(host.options, self), label: (self.text || self.label || "").trim(), value: self.value, selectValue: host.value, multiple: host.multiple, selectedCount: host.selectedOptions.length };
+  }
+
+  // 2) native <select>
+  if (self instanceof HTMLSelectElement) {
+    if (self.matches(":disabled")) throw new Error("Select is disabled");
+    var want = { index: o.optionIndex, label: o.option, value: o.value };
+    if (want.index === null && want.label === null && want.value === null) want.value = o.value;
+    if (self.multiple && want.index === null && want.label === null) {
+      throw new Error("This is a multi-select: pass optionIndex/option (multiple:true is only for value)");
+    }
+    var picked = pick(self, want);
+    // Assigning .selected on one option of a single-select clears the others;
+    // on a multiple-select it adds. Either way, verify the wanted one stuck.
+    sset.call(picked.opt, true);
+    if (!self.isConnected || Array.from(self.selectedOptions).indexOf(picked.opt) === -1) throw new Error("Select did not retain the requested option");
+    self.focus();
+    self.dispatchEvent(new Event("change", { bubbles: true }));
+    return { kind: "option", index: Array.prototype.indexOf.call(self.options, picked.opt), label: (picked.opt.text || picked.opt.label || "").trim(), value: picked.opt.value, selectValue: self.value, multiple: self.multiple, selectedCount: self.selectedOptions.length };
+  }
+
+  // 3) ARIA combobox / listbox / option — no programmatic path, only clicks.
+  var role = (self.getAttribute && self.getAttribute("role")) || "";
+  if (role === "option" || self.matches("[role=option]")) {
+    throw new Error("ARIA option: cannot be selected programmatically (needs a trusted click on this element).");
+  }
+  if (role === "combobox" || role === "listbox" || role === "menu" || role === "radiolist" || role === "tree" || role === "treeitem") {
+    throw new Error("ARIA combobox/listbox: cannot be set programmatically. Click this control, then click the option element (each is a separate axTree index).");
+  }
+  throw new Error("Accessibility element does not expose options");
+}`;
 
 const AX_SET_VALUE_HELPER = `function(argument){
   var t = argument && argument.value;
@@ -1112,33 +1505,78 @@ const AX_SET_VALUE_HELPER = `function(argument){
     }
     if (changed) notify();
     if (!self.isConnected || self.checked !== want) throw new Error("Checkbox did not retain the requested state");
-    return "done";
+    return { kind: self.type, checked: want };
   }
 
   if (self instanceof HTMLSelectElement) {
     check("Select");
-    if (self.multiple) throw new Error("Multi-select controls are not supported");
     var opts = Array.from(self.options);
-    var opt = opts.find(function (x) { return x.value === t; });
-    if (!opt) {
-      var byLabel = opts.filter(function (x) { return x.label === t || x.text === t; });
-      if (byLabel.length !== 1) throw new Error(byLabel.length === 0 ? "Select option not found" : "Select option label is ambiguous");
-      opt = byLabel[0];
-    }
-    if (opt.disabled) throw new Error("Select option is disabled");
+    var list = function () {
+      return "Available options: " + opts.map(function (x, i) {
+        return i + ":\\"" + ((x.text || x.label || "").trim()) + "\\"(value=" + x.value + (x.disabled ? ",disabled" : "") + ")";
+      }).join(" ");
+    };
     var sset = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, "selected").set;
     if (!sset) throw new Error("native selected setter unavailable");
+
+    // Multi-select: pass an array (or a "a, b" string) and every named option
+    // is selected in one call; anything not named is deselected.
+    if (self.multiple) {
+      var wanted = Array.isArray(t) ? t : String(t == null ? "" : t).split(/[,|]/);
+      if (!wanted.length) throw new Error("Multi-select needs at least one option. " + list());
+      var chosen = [];
+      for (var wi = 0; wi < wanted.length; wi++) {
+        var w = String(wanted[wi]).trim();
+        var byVal = opts.filter(function (x) { return x.value === w; });
+        var byLbl = opts.filter(function (x) { return (x.text || x.label || "").trim() === w || (x.label || "").trim() === w; });
+        var found = byVal.length === 1 ? byVal[0] : (byLbl.length === 1 ? byLbl[0] : null);
+        if (!found) throw new Error("No option matches \\"" + w + "\\" (" + (wi + 1) + " of " + wanted.length + "). " + list());
+        if (byVal.length > 1 || byLbl.length > 1) throw new Error("Option \\"" + w + "\\" is ambiguous. Use optionIndex with axSelectOption. " + list());
+        if (found.disabled) throw new Error("Option \\"" + ((found.text || found.label || "").trim()) + "\\" is disabled. " + list());
+        if (chosen.indexOf(found) === -1) chosen.push(found);
+      }
+      self.focus();
+      for (var oi = 0; oi < opts.length; oi++) sset.call(opts[oi], chosen.indexOf(opts[oi]) !== -1);
+      var selNow = Array.from(self.selectedOptions);
+      if (selNow.length !== chosen.length) throw new Error("Multi-select kept " + selNow.length + " of " + chosen.length + " options");
+      for (var ci = 0; ci < chosen.length; ci++) if (selNow.indexOf(chosen[ci]) === -1) throw new Error("Multi-select did not retain option \\"" + ((chosen[ci].text || chosen[ci].label || "").trim()) + "\\"");
+      self.dispatchEvent(new Event("change", { bubbles: true }));
+      // Report the picks so the model can confirm which options landed.
+      return { kind: "option", multiple: true, selectedCount: selNow.length,
+        selected: chosen.map(function (x) { return { index: opts.indexOf(x), label: (x.text || x.label || "").trim(), value: x.value }; }) };
+    }
+
+    var opt = opts.find(function (x) { return x.value === t; });
+    if (!opt) {
+      var byLabel = opts.filter(function (x) { return (x.text || x.label || "").trim() === String(t) || (x.label || "").trim() === String(t); });
+      if (byLabel.length === 0) throw new Error("Select option not found. " + list());
+      if (byLabel.length > 1) throw new Error("Select option label is ambiguous (" + byLabel.length + " matches). Use optionIndex with axSelectOption. " + list());
+      opt = byLabel[0];
+    }
+    if (opt.disabled) throw new Error("Select option is disabled. " + list());
     var changedOpt = !opt.selected;
     self.focus();
     sset.call(opt, true);
+    // selectedOptions is a live HTMLCollection (no indexOf) — copy it first.
+    if (!self.isConnected || Array.from(self.selectedOptions).indexOf(opt) === -1) throw new Error("Select did not retain the requested option");
     if (changedOpt) notify();
-    if (!self.isConnected || self.selectedOptions[0] !== opt) throw new Error("Select did not retain the requested option");
-    return "done";
+    // Report the pick so the model can confirm the right option landed
+    // (axSelectOption and the server formatter both surface this).
+    return { kind: "option", index: opts.indexOf(opt), label: (opt.text || opt.label || "").trim(), value: opt.value,
+             selectValue: self.value, multiple: false, selectedCount: 1 };
+  }
+
+  // ARIA widgets expose a "value" in the AX tree but cannot be set programmatically.
+  if (!(self instanceof HTMLInputElement || self instanceof HTMLSelectElement || self instanceof HTMLTextAreaElement) &&
+      self.getAttribute && /^(combobox|listbox|menu|radiolist|menuitem|tree|treeitem|table|row|rowheader|rowgroup|cell|columnheader|grid)$/.test(self.getAttribute("role") || "")) {
+    throw new Error("ARIA " + self.getAttribute("role") + " cannot take a programmatic value. Click its options instead (axTree gives each option its own index, then axClick).");
   }
 
   if (self instanceof HTMLInputElement || self instanceof HTMLTextAreaElement) {
     var label = self instanceof HTMLTextAreaElement ? "Text area" : "Input";
-    if (self instanceof HTMLInputElement && self.type === "file") throw new Error("File inputs cannot be set programmatically");
+    if (self instanceof HTMLInputElement && self.type === "file") {
+      throw new Error("File inputs cannot be set with axSetValue; use axUploadFiles (elementIndex + files).");
+    }
     check(label, true);
     self.focus();
     var proto = self instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1157,7 +1595,7 @@ const AX_SET_VALUE_HELPER = `function(argument){
     if (self.value !== next) throw new Error(label + " rejected value");
     kb();
     if (prev !== self.value) notify();
-    return "done";
+    return { kind: self instanceof HTMLTextAreaElement ? "textarea" : "input", value: self.value };
   }
 
   if (self instanceof HTMLElement && self.isContentEditable) {
@@ -1170,11 +1608,335 @@ const AX_SET_VALUE_HELPER = `function(argument){
       self.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: nextCe, inputType: "insertText" }));
       self.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    return "done";
+    return { kind: "editable", value: nextCe };
   }
 
-  throw new Error("Accessibility element does not expose a settable value");
+  throw new Error("Accessibility element does not expose a settable value (role=" + (self.tagName ? self.tagName.toLowerCase() : "node") + ")");
 }`;
+
+/**
+ * Batch form autofill: one round trip that resolves N fields by label / selector
+ * / name / placeholder and sets each with the same rules axSetValue uses (the
+ * helper source is injected verbatim, so the two can never drift apart).
+ * Reports a per-field result so the model knows which ones it still has to fix.
+ */
+async function axAutoFillCmd(p) {
+  const tabId = await resolveTabId(p.tabId);
+  await ensureAttached(tabId);
+  const raw = p.fields;
+  if (!Array.isArray(raw) || !raw.length) {
+    throw new Error('axAutoFill requires fields: [{ label|selector|name, value }, ...]');
+  }
+  const fields = raw.map((f) => ({
+    selector: f && typeof f.selector === 'string' ? f.selector : null,
+    label: f && f.label != null ? String(f.label) : (f && f.text != null ? String(f.text) : null),
+    name: f && f.name != null ? String(f.name) : null,
+    value: f && f.value != null ? (typeof f.value === 'boolean' ? (f.value ? '1' : '0') : f.value) : '',
+    optional: !!(f && f.optional),
+  }));
+  const setSrc = AX_SET_VALUE_HELPER;
+  // Both pieces are plain strings whose escapes have already been resolved by
+  // the outer template literal, so splicing them into one page expression is
+  // safe. Injecting the real helper verbatim means autofill rules can never
+  // drift from axSetValue's.
+  const expr = '(function(){\n' +
+    'var SET_VALUE = ' + setSrc + ';\n' +
+    'var FIELDS = ' + JSON.stringify(fields) + ';\n' +
+    AX_AUTOFILL_BODY +
+    '\n})()';
+  const res = await cdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
+  if (res && res.exceptionDetails) {
+    const d = res.exceptionDetails;
+    throw new Error((d.exception && d.exception.description) || d.text || 'autofill failed in the page');
+  }
+  const v = (res && res.result && res.result.value) || {};
+  const list = Array.isArray(v.fields) ? v.fields : [];
+  const filled = list.filter((f) => f.ok).length;
+  return {
+    filled,
+    total: list.length,
+    fields: list,
+    skipped: Array.isArray(v.skipped) ? v.skipped : [],
+  };
+}
+
+const AX_AUTOFILL_BODY = `
+  function eq(a, b) {
+    a = String(a == null ? "" : a).replace(/\\s+/g, " ").trim().toLowerCase();
+    b = String(b == null ? "" : b).replace(/\\s+/g, " ").trim().toLowerCase();
+    return a !== "" && a === b;
+  }
+  function desc(el) {
+    var tag = el.tagName ? String(el.tagName).toLowerCase() : "node";
+    return tag + (el.id ? "#" + el.id : "") + (el.name ? "[name=" + el.name + "]" : "");
+  }
+  function resolve(f) {
+    if (f.selector) {
+      var bySel = null;
+      try { bySel = document.querySelector(f.selector); } catch (e) { return { err: "invalid selector: " + e.message }; }
+      if (!bySel) return { err: "selector not found: " + f.selector };
+      return { el: bySel };
+    }
+    var want = f.label != null ? f.label : (f.name != null ? f.name : null);
+    if (want == null) return { err: "field needs selector, label or name" };
+    var found = [];
+    var seen = [];
+    function add(el) { if (el && seen.indexOf(el) === -1) { seen.push(el); found.push(el); } }
+    // <label for=x> and labels wrapping a control
+    var labels = document.querySelectorAll("label");
+    for (var i = 0; i < labels.length; i++) {
+      var lab = labels[i];
+      if (eq(lab.textContent, want)) {
+        if (lab.htmlFor) add(document.getElementById(lab.htmlFor));
+        var inner = lab.querySelector("input,select,textarea,button");
+        if (inner) add(inner);
+      }
+    }
+    // aria-label / aria-labelledby
+    var aria = document.querySelectorAll("[aria-label],[aria-labelledby]");
+    for (var j = 0; j < aria.length; j++) {
+      var a = aria[j];
+      var label = a.getAttribute("aria-label") || "";
+      if (!label && a.getAttribute("aria-labelledby")) {
+        var ref = document.getElementById(a.getAttribute("aria-labelledby"));
+        label = ref ? ref.textContent : "";
+      }
+      if (eq(label, want)) add(a);
+    }
+    // name= and placeholder=
+    var named = document.querySelectorAll("[name]");
+    for (var k = 0; k < named.length; k++) if (eq(named[k].getAttribute("name"), want)) add(named[k]);
+    var ph = document.querySelectorAll("[placeholder]");
+    for (var m = 0; m < ph.length; m++) if (eq(ph[m].getAttribute("placeholder"), want)) add(ph[m]);
+    if (found.length === 0) return { err: "no control found for this label" };
+    if (found.length > 1) {
+      var descs = [];
+      for (var n = 0; n < found.length; n++) descs.push(desc(found[n]));
+      return { err: "label matches " + found.length + " controls (" + descs.join(", ") + "); use selector" };
+    }
+    return { el: found[0] };
+  }
+  function apply(el, value) {
+    var ok = true, err = null;
+    try { SET_VALUE.call(el, { value: value }); } catch (e) { ok = false; err = ((e && e.message) || String(e)) || "set failed"; }
+    return { ok: ok, err: err };
+  }
+  function readback(el) {
+    if (el instanceof HTMLSelectElement) {
+      var sel = Array.from(el.selectedOptions).map(function (o) { return (o.text || o.label || "").trim(); });
+      return { kind: "select", value: el.value, selected: sel };
+    }
+    if (el instanceof HTMLInputElement && el.type === "checkbox") return { kind: "checkbox", value: el.checked ? "1" : "0" };
+    if (el instanceof HTMLInputElement && el.type === "radio") return { kind: "radio", value: el.checked ? "1" : "0" };
+    if (el instanceof HTMLInputElement) return { kind: "input", value: el.value };
+    if (el instanceof HTMLTextAreaElement) return { kind: "textarea", value: el.value };
+    if (el.isContentEditable) return { kind: "editable", value: (el.textContent || "").trim() };
+    return { kind: "node", value: null };
+  }
+  var results = [];
+  var skipped = [];
+  for (var q = 0; q < FIELDS.length; q++) {
+    var f = FIELDS[q];
+    var wantTxt = f.label != null ? f.label : (f.name != null ? f.name : (f.selector || ""));
+    var r = resolve(f);
+    if (r.err) {
+      if (f.optional) skipped.push(wantTxt);
+      else results.push({ field: wantTxt, ok: false, error: r.err });
+      continue;
+    }
+    if (f.value === "" && f.optional) { skipped.push(wantTxt); continue; }
+    var el = r.el;
+    // ARIA widgets need clicks, not values; report it instead of throwing the
+    // whole batch.
+    var role = el.getAttribute && el.getAttribute("role");
+    if (role && ["combobox", "listbox", "menu", "radiolist", "tree", "treeitem"].indexOf(role) !== -1 &&
+        !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement)) {
+      results.push({ field: wantTxt, ok: false, error: "ARIA " + role + " needs clicks (axTree + axClick on each option)", kind: "aria" });
+      continue;
+    }
+    var applied = apply(el, f.value);
+    if (!applied.ok) { results.push({ field: wantTxt, ok: false, error: applied.err, tag: desc(el) }); continue; }
+    var rb = readback(el);
+    results.push({ field: wantTxt, ok: true, value: f.value, tag: desc(el), readback: rb });
+  }
+  return { fields: results, skipped: skipped };
+`;
+
+// ---- file uploads ----------------------------------------------------------
+//
+// Facts verified against a real Chromium (scripts/e2e-ax/cdp-probe*.js):
+//   * DOM.setFileInputFiles accepts backendNodeId / nodeId / objectId.
+//   * It DOES fire input + change on the control (no manual dispatch needed).
+//   * A single <input type=file> clamps to one file; `multiple` accepts many.
+//   * A path that does not exist is accepted silently and arrives with size 0
+//     (the extension has no filesystem, so this is the tell we surface).
+//   * files: [] does NOT clear the control — the documented way is [''].
+//   * Page.setInterceptFileChooserDialog + Page.fileChooserOpened capture the
+//     chooser a real "Choose file" button opens, with its backendNodeId and
+//     mode ('selectSingle' | 'selectMultiple'). The interception setting
+//     survives navigation, but a pending chooser does NOT freeze the page (unlike
+//     JS dialogs) and cannot be cancelled with Escape — disabling interception
+//     is what releases it.
+//
+// Uploads are the one case where clicking is not enough: a page's own button
+// opens a chooser that would otherwise sit unanswered, so the pair below covers
+// both paths.
+
+// tabId -> { url } recorded when interception was armed
+const chooserArmed = new Set();
+const chooserUrl = new Map();
+
+/** tabId -> Array<{ backendNodeId, mode, frameId, at, url }> */
+const choosersByTab = new Map();
+
+/** Resolve a CSS selector in the main frame to a backendNodeId. */
+async function selectorBackendNode(tabId, selector) {
+  const doc = await cdp(tabId, 'DOM.getDocument', { depth: -1 });
+  if (!doc || !doc.root) throw new Error('Could not read the document');
+  const q = await cdp(tabId, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector });
+  if (!q || !q.nodeId) throw new Error('No element matches selector "' + selector + '"');
+  const d = await cdp(tabId, 'DOM.describeNode', { nodeId: q.nodeId });
+  if (!d || !d.node) throw new Error('Could not describe "' + selector + '"');
+  return d.node.backendNodeId;
+}
+
+async function fileChooserState(tabId) {
+  const list = choosersByTab.get(tabId) || [];
+  let url = null;
+  try { const t = await chrome.tabs.get(tabId); url = t && t.url ? t.url : null; } catch { /* gone */ }
+  return list.map((c) => ({
+    backendNodeId: c.backendNodeId,
+    mode: c.mode,
+    frameId: c.frameId,
+    openMs: Date.now() - c.at,
+    stale: !!(c.url && url && c.url !== url),
+  }));
+}
+
+async function axFileChooserCmd(p) {
+  const tabId = await resolveTabId(p.tabId);
+  await ensureAttached(tabId);
+  const action = p.action || 'status';
+
+  if (action === 'arm') {
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+    chooserArmed.add(tabId);
+    const url = await currentTabUrl(tabId);
+    if (url) chooserUrl.set(tabId, url);
+    return { action: 'arm', armed: true, tabId, note: 'Click the page\u2019s upload button next, then read this back with action:"list" and answer it.' };
+  }
+
+  if (action === 'clear') {
+    // Releases a chooser the model can\u2019t answer (Escape does nothing).
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false });
+    chooserArmed.delete(tabId);
+    choosersByTab.delete(tabId);
+    return { action: 'clear', cleared: true, tabId };
+  }
+
+  if (action === 'answer') {
+    const files = Array.isArray(p.files) ? p.files.filter((f) => typeof f === 'string' && f.length) : [];
+    const list = choosersByTab.get(tabId) || [];
+    if (!list.length) throw new Error('No pending file chooser on this tab. Arm it first (action:"arm"), click the upload button, then action:"list".');
+    const c = list[0];
+    if (!files.length && p.clear !== true) throw new Error('answer needs files: ["/abs/path", ...] (or clear:true to cancel)');
+    const target = p.clear === true ? [''] : files;
+    await cdp(tabId, 'DOM.setFileInputFiles', { files: target, backendNodeId: c.backendNodeId });
+    choosersByTab.delete(tabId);
+    return { action: 'answer', answered: true, mode: c.mode, files: target, backendNodeId: c.backendNodeId };
+  }
+
+  if (action === 'list' || action === 'status') {
+    const list = await fileChooserState(tabId);
+    return {
+      action: 'list',
+      open: list,
+      armed: chooserArmed.has(tabId),
+      note: list.length
+        ? 'Answer with action:"answer" and files:[...], or action:"clear" to cancel.'
+        : (chooserArmed.has(tabId)
+          ? 'Armed but nothing has opened yet — click the upload control (axClick or click) to trigger the chooser.'
+          : 'Not armed. Call action:"arm" before clicking an upload button.'),
+    };
+  }
+  throw new Error('axFileChooser action must be arm | list | answer | clear');
+}
+
+const FILE_INPUT_PROBE = `function(){
+  if (!(this instanceof HTMLInputElement) || this.type !== "file") {
+    throw new Error("Element is not a file input (" + (this.tagName ? this.tagName.toLowerCase() : "node") + ")");
+  }
+  if (this.matches(":disabled") || this.getAttribute("aria-disabled") === "true") throw new Error("File input is disabled");
+  return { multiple: !!this.multiple, accept: this.accept || null, currentFiles: this.files.length };
+}`;
+
+const FILE_READBACK = `function(){
+  if (!(this instanceof HTMLInputElement) || this.type !== "file") return null;
+  return {
+    count: this.files.length,
+    names: Array.from(this.files).map(function(f){ return f.name; }),
+    sizes: Array.from(this.files).map(function(f){ return f.size; }),
+    types: Array.from(this.files).map(function(f){ return f.type || null; }),
+    multiple: !!this.multiple
+  };
+}`;
+
+async function axUploadFilesCmd(p) {
+  const tabId = await resolveTabId(p.tabId);
+  await ensureAttached(tabId);
+
+  const files = Array.isArray(p.files) ? p.files.filter((f) => typeof f === 'string' && f.length) : [];
+  const clearing = p.clear === true || (files.length === 0 && p.files != null);
+  if (!files.length && !clearing) {
+    throw new Error('axUploadFiles requires files: ["/absolute/path", ...] (pass clear:true to empty the control)');
+  }
+
+  let target;
+  let label;
+  if (p.elementIndex != null) {
+    const t = await axTarget(tabId, p.elementIndex);
+    target = t;
+    label = 'AX element #' + p.elementIndex + ' (' + (t.role || 'node') + ')';
+  } else if (p.selector) {
+    const backendNodeId = await selectorBackendNode(tabId, p.selector);
+    target = { backendNodeId };
+    label = 'element "' + p.selector + '"';
+  } else {
+    throw new Error('axUploadFiles requires elementIndex (from axTree) or selector');
+  }
+
+  const probe = await callFunctionOn(tabId, target, FILE_INPUT_PROBE, null);
+  if (probe === false || !probe) throw new Error('Target is not a usable file input');
+  if (!files.length && clearing && !probe.currentFiles) {
+    return { uploaded: true, cleared: true, files: [], alreadyEmpty: true, label };
+  }
+  // CDP replaces the whole selection, and a single input keeps only the first
+  // file — say so instead of letting the model count files that never landed.
+  const effective = probe.multiple ? files : files.slice(0, 1);
+  const payload = clearing ? [''] : effective;
+  await cdp(tabId, 'DOM.setFileInputFiles', { files: payload, backendNodeId: target.backendNodeId });
+
+  const back = await callFunctionOn(tabId, target, FILE_READBACK, null);
+  const empty = clearing || payload.length === 0;
+  const zeroSize = !empty && back && back.sizes && back.sizes.filter((s) => s === 0).length;
+  return {
+    uploaded: true,
+    label,
+    requested: files.length,
+    set: effective.length,
+    cleared: clearing || undefined,
+    multiple: probe.multiple,
+    accept: probe.accept || undefined,
+    files: back ? back.names : [],
+    sizes: back ? back.sizes : [],
+    count: back ? back.count : 0,
+    events: 'input+change dispatched by CDP',
+    clamped: !probe.multiple && files.length > 1 ? files.length - 1 : undefined,
+    warning: zeroSize
+      ? (zeroSize + ' file(s) landed with size 0 — the path likely does not exist (CDP accepts missing paths silently); the extension cannot read your disk, so re-check the path on your machine')
+      : undefined,
+  };
+}
 
 /**
  * Editor-aware trusted typing. Mirrors ChatGPT's typeText: for each character
@@ -1821,6 +2583,7 @@ async function dispatch(method, params) {
     case 'closeTab': return await closeTabCmd(p);
     case 'attach': return await attachCmd(p);
     case 'detach': return await detachCmd(p);
+    case 'detachAll': return await detachAllCmd(p);
     case 'navigate': return await navigateCmd(p);
     case 'back': return await backCmd(p);
     case 'forward': return await forwardCmd(p);
@@ -1840,6 +2603,10 @@ async function dispatch(method, params) {
     case 'axType': return await axTypeCmd(p);
     case 'axPressKey': return await axPressKeyCmd(p);
     case 'axSelectText': return await axSelectTextCmd(p);
+    case 'axSelectOption': return await axSelectOptionCmd(p);
+    case 'axAutoFill': return await axAutoFillCmd(p);
+    case 'axUploadFiles': return await axUploadFilesCmd(p);
+    case 'axFileChooser': return await axFileChooserCmd(p);
     case 'visibleElements': return await visibleElementsCmd(p);
     case 'links': return await linksCmd(p);
     case 'text': return await textCmd(p);
@@ -1866,11 +2633,7 @@ function handleServerMessage(raw) {
 
   if (msg.type === 'event') {
     if (msg.method === 'ping') { send({ type: 'event', method: 'pong', payload: { t: msg.payload && msg.payload.t } }); return; }
-    if (msg.method === 'config') {
-      // Optional: server may push { wsUrl, ... } overrides.
-      try { if (msg.payload && msg.payload.wsUrl) chrome.storage.local.set({ wsUrl: msg.payload.wsUrl }); } catch { /* ignore */ }
-      return;
-    }
+    if (msg.method === 'config') return; // reserved; the extension owns its own endpoint now
     if (msg.method === 'detachAll') { detachAll(); return; }
     return;
   }
@@ -1902,6 +2665,21 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       pushConsole(tabId, { level: params.type || 'log', text: (params.args || []).map(formatArg).join(' ').slice(0, 2000) });
     } else if (method === 'Runtime.exceptionThrown') {
       pushConsole(tabId, { level: 'error', text: ((params.exceptionDetails && (params.exceptionDetails.exception && params.exceptionDetails.exception.description || params.exceptionDetails.text)) || 'Exception').slice(0, 2000) });
+    } else if (method === 'Page.fileChooserOpened') {
+      // Only arrives when axFileChooser armed interception. The page keeps running
+      // (unlike a JS dialog), so we just remember what is waiting.
+      const arr = choosersByTab.get(tabId) || [];
+      arr.push({
+        backendNodeId: params.backendNodeId,
+        mode: params.mode || 'selectSingle',
+        frameId: params.frameId || null,
+        at: Date.now(),
+        // Event listeners are synchronous; use the URL recorded when we armed.
+        url: chooserUrl.get(tabId) || null,
+      });
+      // Keep only the newest; a second click supersedes the first.
+      if (arr.length > 5) arr.splice(0, arr.length - 5);
+      choosersByTab.set(tabId, arr);
     } else if (method === 'Page.javascriptDialogOpening') {
       // The page opened alert/confirm/prompt/beforeunload and is now blocked
       // until we accept or dismiss it.
@@ -1943,10 +2721,17 @@ function pushTabsChanged() {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   pushTabsChanged();
   // Invalidate captured AX indices whenever the page starts navigating or the URL changes.
-  if (changeInfo && (changeInfo.status === 'loading' || changeInfo.url)) axByTab.delete(tabId);
+  if (changeInfo && (changeInfo.status === 'loading' || changeInfo.url)) {
+    axByTab.delete(tabId);
+    // A chooser opened by the old document is gone. Interception itself
+    // survives navigation (verified), so stay armed and just refresh the URL
+    // we compare staleness against.
+    choosersByTab.delete(tabId);
+    if (chooserArmed.has(tabId) && changeInfo.url) chooserUrl.set(tabId, changeInfo.url);
+  }
 });
 chrome.tabs.onCreated.addListener(pushTabsChanged);
-chrome.tabs.onRemoved.addListener((tabId) => { axByTab.delete(tabId); dialogsByTab.delete(tabId); dialogLogByTab.delete(tabId); viewportByTab.delete(tabId); pushTabsChanged(); });
+chrome.tabs.onRemoved.addListener((tabId) => { axByTab.delete(tabId); dialogsByTab.delete(tabId); dialogLogByTab.delete(tabId); viewportByTab.delete(tabId); choosersByTab.delete(tabId); chooserUrl.delete(tabId); chooserArmed.delete(tabId); pushTabsChanged(); });
 chrome.tabs.onActivated.addListener(pushTabsChanged);
 
 // ---- popup / runtime messaging --------------------------------------------
@@ -1955,22 +2740,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.cmd === 'status') {
     Promise.resolve(getActiveTabId()).then((activeTabId) => {
       sendResponse({
-        connected: !!(ws && ws.readyState === WebSocket.OPEN),
+        connected: isConnected(),
+        enabled,
+        target,
         browserId: browserId,
         activeTabId: activeTabId,
         attachedTabs: Array.from(attachedTabs),
-        wsUrl: wsUrl,
+        wsUrl,
+        liveWsUrl: CONFIG.liveWsUrl,
+        devWsUrl: CONFIG.devWsUrl,
       });
     });
     return true; // async
   }
+  if (msg.cmd === 'setTarget') {
+    Promise.resolve(setTarget(msg.target, msg.url)).then(() => sendResponse({ ok: true, target, wsUrl }));
+    return true;
+  }
+  if (msg.cmd === 'setEnabled') {
+    Promise.resolve(setEnabled(msg.enabled)).then(() => sendResponse({ ok: true, enabled }));
+    return true;
+  }
+  if (msg.cmd === 'toggle') {
+    Promise.resolve(setEnabled(!enabled)).then(() => sendResponse({ ok: true, enabled }));
+    return true;
+  }
   if (msg.cmd === 'reconnect') {
+    // Hard retry without changing the user's connect setting.
     stopHeartbeat();
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    connecting = false;
+    reconnectAttempt = 0;
     try { if (ws) ws.close(); } catch { /* ignore */ }
     ws = null;
-    reconnectAttempt = 0;
-    connect();
-    sendResponse({ ok: true });
+    if (enabled) connect();
+    paintIcon();
+    sendResponse({ ok: true, enabled });
     return true;
   }
   if (msg.cmd === 'detachAll') {
@@ -1979,8 +2784,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.cmd === 'setWsUrl') {
-    if (msg.url && typeof msg.url === 'string') { wsUrl = msg.url; try { chrome.storage.local.set({ wsUrl: msg.url }); } catch { /* ignore */ } }
-    sendResponse({ ok: true, wsUrl });
+    if (msg.url && typeof msg.url === 'string') { target = 'custom'; wsUrl = msg.url; try { chrome.storage.local.set({ wsTarget: target, wsUrl: msg.url }); } catch { /* ignore */ } }
+    sendResponse({ ok: true, wsUrl, target });
     return true;
   }
 });
@@ -1988,25 +2793,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // ---- boot ------------------------------------------------------------------
 async function loadSession() {
   try {
-    const res = await chrome.storage.local.get('sessionName');
+    const res = await chrome.storage.local.get(['sessionName', 'enabled', 'wsTarget', 'wsUrl']);
     if (res && typeof res.sessionName === 'string' && res.sessionName) sessionName = res.sessionName;
+    if (res && typeof res.enabled === 'boolean') enabled = res.enabled;
+    if (res && typeof res.wsTarget === 'string') target = res.wsTarget;
+    if (res && typeof res.wsUrl === 'string' && res.wsUrl) wsUrl = res.wsUrl;
   } catch { /* ignore */ }
 }
 
 function boot() {
   getBrowserId();
-  loadSession();
-  connect();
+  Promise.resolve(loadSession()).then(() => {
+    paintIcon();
+    connect();
+  });
   try { chrome.alarms.create('keepalive', { periodInMinutes: CONFIG.keepaliveAlarmMinutes }); } catch { /* ignore */ }
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === 'keepalive') {
     // Wake the worker and make sure we are connected.
-    if (!ws || ws.readyState > WebSocket.OPEN) connect();
+    if (enabled && (!ws || ws.readyState > WebSocket.OPEN)) connect();
+    paintIcon();
   }
 });
-chrome.runtime.onInstalled.addListener(() => { connect(); });
-chrome.runtime.onStartup.addListener(() => { connect(); });
+chrome.runtime.onInstalled.addListener(() => { paintIcon(); connect(); });
+chrome.runtime.onStartup.addListener(() => { paintIcon(); connect(); });
 
 boot();
