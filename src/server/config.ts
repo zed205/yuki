@@ -106,7 +106,7 @@ const defaultConfig: Config = {
     estimateSafetyMargin: 1.15,
     toolResultMaxChars: 16000,
     charsPerToken: 3.0,
-    stagedSummaryBudget: 0.5,
+    stagedSummaryBudget: 0.4,
     maxMidTurnCompactions: 3,
   },
   rawLLMLog: {

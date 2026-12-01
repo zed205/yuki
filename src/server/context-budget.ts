@@ -15,7 +15,11 @@ import { splitLines } from './utils/line-endings';
 // Deliberately pessimistic: compacting a little early is free, a 400 is not.
 export const DEFAULT_CHARS_PER_TOKEN = 3.0;
 const MIN_CHARS_PER_TOKEN = 1.5;
-const MAX_CHARS_PER_TOKEN = 6;
+// The ceiling must sit ABOVE the value calibration converges to, or the estimate
+// pins there and can never self-correct. Production showed it pinned at 6.00 for
+// dozens of turns while the real rate was ~8.8, so every estimate over-counted
+// by ~1.47x and compaction fired far too early for ordinary turns.
+const MAX_CHARS_PER_TOKEN = 16;
 const PER_MESSAGE_OVERHEAD_TOKENS = 8;
 const PER_TOOL_CALL_OVERHEAD_TOKENS = 6;
 const CALIBRATION_WEIGHT = 0.3;
@@ -187,14 +191,22 @@ export function requestChars(messages: Array<Record<string, any>>): number {
 /**
  * Fold the provider's reported prompt token count back into the session so the
  * next estimate starts from reality rather than a character heuristic.
+ *
+ * `measuredTextChars` must exclude raw image payloads and `imageTokenCost`
+ * must carry the tokens those images did cost: base64 runs at ~1.5
+ * chars/token, so mixing it into the ratio drags charsPerToken toward the
+ * floor and every later estimate under-counts by ~3x — which is how a
+ * summarizer chunk budgeted at 128k tokens reached the provider as 406,819.
  */
 export function calibrateFromUsage(
   session: Session,
   actualPromptTokens: number,
-  measuredChars: number,
+  measuredTextChars: number,
+  imageTokenCost = 0,
 ): void {
-  if (!actualPromptTokens || actualPromptTokens <= 0 || !measuredChars || measuredChars <= 0) return;
-  const observed = clamp(measuredChars / actualPromptTokens, MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN);
+  const textTokensOnly = actualPromptTokens - imageTokenCost;
+  if (!textTokensOnly || textTokensOnly <= 0 || !measuredTextChars || measuredTextChars <= 0) return;
+  const observed = clamp(measuredTextChars / textTokensOnly, MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN);
   const prev = session.charsPerToken;
   session.charsPerToken = prev
     ? prev * (1 - CALIBRATION_WEIGHT) + observed * CALIBRATION_WEIGHT
@@ -203,13 +215,95 @@ export function calibrateFromUsage(
 }
 
 const READ_SHOWING_RE = /\[Showing lines (\d+)-(\d+) of (\d+)\]\s*$/;
-const IMAGE_RESULT_PREFIXES = ['data:image/', 'iVBORw0KGgo', '/9j/'];
+// Base64 payloads come in several shapes, so the magic prefixes are only half
+// the story. The length+alphabet fallback catches a large payload that is
+// plain base64 (e.g. a tool returning raw bytes with no data: prefix). It has
+// to be strict, or ordinary long text is mistaken for an image and its tokens
+// vanish from the accounting: valid base64 is always a multiple of 4 characters
+// with no whitespace, and base64 of binary data always mixes upper case, lower
+// case and digits. Uniform runs ('A'×N) and digit-only text fail that test.
+const BASE64_ALPHABET_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const IMAGE_BASE64_MIN_LEN = 8192;
 
 /** Inline image payloads must never be truncated — they are vision input. */
 export function isImageResult(result: string | undefined): boolean {
   if (!result) return false;
-  const head = result.slice(0, 32);
-  return IMAGE_RESULT_PREFIXES.some(p => head.startsWith(p));
+  const head = result.slice(0, 256);
+  if (head.startsWith('data:image/')) return true;
+  if (head.startsWith('iVBORw0KGgo') || head.startsWith('/9j/') || head.startsWith('UklGR')) return true;
+  if (
+    result.length >= IMAGE_BASE64_MIN_LEN
+    && result.length % 4 === 0
+    && BASE64_ALPHABET_RE.test(result)
+    // Base64 of binary data spans all 64 symbols, so all three letter/digit
+    // classes appear within the first few hundred characters. Real prose and
+    // code contain whitespace (already rejected by the alphabet test);
+    // digit-only or single-character runs fail here.
+    && /[0-9]/.test(head) && /[a-z]/.test(head) && /[A-Z]/.test(head)
+  ) return true;
+  return false;
+}
+
+/**
+ * Character volume of base64 payloads travelling inside string message content.
+ *
+ * Multimodal `image_url` parts are NOT counted (requestChars already ignores
+ * them); this catches the case where a whole tool message's content IS the blob,
+ * which is the leak that made a 200k-char screenshot look like 40k tokens.
+ * Those bytes run at ~1.5 chars/token, so they cannot be mixed into a ratio
+ * meant to describe prose+code (~4.9) — doing so dragged charsPerToken from
+ * 6.00 down to 3.88 across a chain of image turns.
+ */
+export function requestBase64Chars(messages: Array<Record<string, any>>): number {
+  let total = 0;
+  for (const msg of messages) {
+    if (typeof msg.content === 'string' && isImageResult(msg.content)) {
+      total += msg.content.length;
+    }
+  }
+  return total;
+}
+
+/** Count of images a request carries (multimodal parts + raw base64 content). */
+export function requestImageCount(messages: Array<Record<string, any>>): number {
+  let total = 0;
+  for (const msg of messages) {
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content as any[]) {
+        if (part && part.type === 'image_url') total++;
+      }
+    } else if (typeof msg.content === 'string' && isImageResult(msg.content)) {
+      total++;
+    }
+  }
+  return total;
+}
+
+/**
+ * Calibration numerator with base64 payloads removed.
+ *
+ * requestChars counts a string-content blob as characters; this subtracts
+ * exactly those back out (multimodal parts were never counted, so there is no
+ * double-subtraction). Pair it with the image token estimate in
+ * calibrateFromUsage and charsPerToken measures the real text rate (~4.9 for
+ * code+prose) instead of a value dragged toward the floor by base64.
+ */
+export function requestTextChars(messages: Array<Record<string, any>>): number {
+  return Math.max(0, requestChars(messages) - requestBase64Chars(messages));
+}
+
+/**
+ * Stand-in stored in history in place of a screenshot's raw base64 payload.
+ *
+ * Shared by storage (`forStorage`), replay (`buildRequestMessages`) and the
+ * estimator (`sessionMessageTokens`) so all three agree on what a turn costs.
+ * The image has already been shown to the model (live, multimodal) and to the
+ * user, so replaying its base64 on every later turn is pure waste — and as
+ * plain text it costs ~70k tokens for one screenshot. The tool_call pairing (id)
+ * is preserved so the transcript stays valid; only the payload becomes this note.
+ */
+export function imageResultPlaceholder(name: string, full: string): string {
+  return `[${name} captured an image (${full.length} chars of base64). The image was shown when it was taken and is not re-sent to the model.]`;
 }
 
 /**

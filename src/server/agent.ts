@@ -25,8 +25,10 @@ import {
   capToolResult,
   estimateRequestTokens,
   estimateSessionTokens,
+  imageResultPlaceholder,
   isImageResult,
-  requestChars,
+  requestImageCount,
+  requestTextChars,
   resolveCharsPerToken,
   textTokens,
 } from './context-budget';
@@ -193,15 +195,31 @@ const IMAGE_RESULT_TOOLS = new Set([
 ]);
 
 /**
- * Stand-in stored in history in place of a screenshot's raw base64 payload.
- * The image has already been shown to the model (live, multimodal) and to the
- * user, so replaying its base64 on every later turn is pure waste — and as
- * plain text it costs ~70k tokens for one screenshot. The tool_call pairing
- * (id) is preserved so the transcript stays valid; only the giant payload is
- * replaced with this short note.
+ * A completed tool call whose payload must reach the model as a vision part.
+ *
+ * Anything whose result is a raw image blob has to go out multimodal, not as a
+ * plain-text tool message: base64 runs at ~1.5 chars/token, so one 900px
+ * screenshot is ~133k real tokens while the char-based estimate charges it
+ * ~40k — a 3x under-count that puts the provider over its window while the
+ * guard still reports headroom. `ext_browser` is name-dispatched, so its
+ * screenshot actions have to be matched on the action, not the tool name.
  */
-function imageResultPlaceholder(name: string, full: string): string {
-  return `[${name} captured an image (${full.length} chars of base64). The image was shown when it was taken and is not re-sent to the model.]`;
+function wantsVisionInjection(toolCall: ToolCall): boolean {
+  if (toolCall.status !== 'completed') return false;
+  if (toolCall.name === 'ext_browser') {
+    const action = (toolCall.parameters as any)?.action;
+    return action === 'screenshot' || action === 'axScreenshot';
+  }
+  return IMAGE_RESULT_TOOLS.has(toolCall.name) || isImageResult(toolCall.result);
+}
+
+/**
+ * The `image_url` payload for a tool result, normalised to a data URL.
+ * `view_image` already returns one; screenshot tools return bare base64.
+ */
+function visionPayload(toolCall: ToolCall): string {
+  const full = toolCall.result || '';
+  return full.startsWith('data:image/') ? full : `data:image/png;base64,${full}`;
 }
 
 /**
@@ -251,30 +269,126 @@ function buildAnchor(prevSummary?: string): string {
   ].join('\n');
 }
 
-/** Cost a stored message will contribute to a summarization request. */
-function summaryEntryCost(m: Message, cpt: number, imageTokens: number, resultLimit: number): number {
-  let total = textTokens(m.content, cpt) + textTokens(m.reasoningContent, cpt) + 8;
-  for (const tc of m.toolCalls || []) {
-    total += textTokens(JSON.stringify(tc.parameters ?? {}), cpt) + 8;
-    if (tc.result) total += textTokens(capToolResult(tc.name, tc.parameters, tc.result, resultLimit), cpt);
+/**
+ * Hard character ceiling for one message inside a summarization request.
+ *
+ * Guarantees the worst case is bounded even if a payload slips past image
+ * detection: at base64's ~1.5 chars/token, 24k chars can never cost more than
+ * ~16k tokens, so a single pathological message cannot put the summarizer over
+ * the model window on its own.
+ */
+const SUMMARY_MAX_ENTRY_CHARS = 24000;
+/** runSummaryRequest's completion ceiling; must be reserved from any budget. */
+const SUMMARY_MAX_OUTPUT_TOKENS = 4096;
+/**
+ * Pessimism applied when measuring a summary request just before it is sent.
+ *
+ * This is deliberately relative to the session's calibrated chars/token, not an
+ * absolute ratio: applying an absolute base64 ratio (~1.5) here would inflate
+ * every ordinary text request ~2x and force constant content loss. Base64 is
+ * kept out of summary chunks upstream instead — summaryResultText folds image
+ * payloads to a note and caps every entry — so the detector plus the entry cap
+ * is the base64 guard, and this factor only covers tokenizer noise.
+ */
+const SUMMARY_SAFETY_FACTOR = 1.25;
+/**
+ * Budget slack every summary request carries beyond its history: per-message
+ * overhead across a long chunk (~8 tokens each), plus the anchor line. Sized
+ * for a few hundred messages so a full chunk never trips the clamp by a rounding
+ * margin — reaching the clamp means content was dropped from the anchor.
+ */
+const SUMMARY_OVERHEAD_TOKENS = 6000;
+
+/**
+ * The limits a summarization request actually applies. Single source of truth:
+ * the cost model and the payload builder must both run through this or the
+ * chunker and the request drift apart (which is exactly how the chunker "fit"
+ * a request the provider rejected).
+ */
+interface SummaryLimits {
+  resultLimit: number;
+  entryLimit: number;
+}
+
+function summaryLimits(configuredResultLimit: number): SummaryLimits {
+  return {
+    resultLimit: Math.min(configuredResultLimit, 8000),
+    entryLimit: SUMMARY_MAX_ENTRY_CHARS,
+  };
+}
+
+/** Text shortened to fit the entry cap, with a marker so the loss is visible. */
+function capSummaryText(text: string | undefined, maxChars: number): string {
+  if (!text) return '';
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n[…truncated for summarization: ${text.length - maxChars} chars dropped]`;
+}
+
+/** The tool-result text a summarization request carries for one call. */
+function summaryResultText(tc: ToolCall, limits: SummaryLimits): string {
+  const full = tc.result || '';
+  if (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(full)) {
+    return imageResultPlaceholder(tc.name, full);
   }
-  if (m.attachments) total += m.attachments.filter(a => a.isImage).length * imageTokens;
+  return capSummaryText(capToolResult(tc.name, tc.parameters, full, limits.resultLimit), limits.entryLimit);
+}
+
+/** Cost a stored message will contribute to a summarization request. */
+function summaryEntryCost(m: Message, cpt: number, imageTokens: number, limits: SummaryLimits): number {
+  const chars = summaryEntryChars(m, limits);
+  const images = m.attachments?.filter(a => a.isImage)?.length || 0;
+  return Math.ceil(chars / cpt) + images * imageTokens + 8;
+}
+
+/**
+ * Character volume of the same message as summaryEntries will actually send it.
+ *
+ * Mirrors summaryEntries field-for-field (content, reasoning_content, the
+ * tool_calls JSON, and one tool message per call) so the chunker's char budget
+ * and the request payload can never drift apart — the drift that let a 128k
+ * "token budget" become a 406,819-token request.
+ */
+function summaryEntryChars(m: Message, limits: SummaryLimits): number {
+  const content = capSummaryText(m.content, limits.entryLimit);
+  const reasoning = capSummaryText(m.reasoningContent, limits.entryLimit);
+  let total = content.length + reasoning.length;
+  if (m.toolCalls?.length) {
+    // entry.tool_calls is JSON.stringify of the {id,type,function} array.
+    total += JSON.stringify(m.toolCalls.map((tc) => ({
+      id: tc.id,
+      type: 'function',
+      function: { name: tc.name, arguments: JSON.stringify(tc.parameters) },
+    }))).length;
+  }
+  for (const tc of m.toolCalls || []) {
+    if (tc.result) total += summaryResultText(tc, limits).length;
+  }
   return total;
 }
 
-/** Split a summarization target into request-sized chunks, preserving order. */
+/**
+ * Split a summarization target into request-sized chunks, preserving order.
+ *
+ * The token estimate is trustworthy here because every entry is already capped
+ * and image-folded (see summaryResultText): no raw base64 can enter a chunk,
+ * and a single pathological message cannot exceed entryLimit chars (~16k tokens
+ * even at base64's ratio). Adding a second pessimistic char bound here would
+ * only shrink chunks ~3x and multiply the number of summarizer round-trips
+ * without reducing risk — the pessimistic ratio belongs in runSummaryRequest's
+ * clamp, which is the last line of defence.
+ */
 function chunkByBudget(
   messages: Message[],
   maxTokens: number,
   cpt: number,
   imageTokens: number,
-  resultLimit: number,
+  limits: SummaryLimits,
 ): Message[][] {
   const chunks: Message[][] = [];
   let current: Message[] = [];
   let total = 0;
   for (const m of messages) {
-    const cost = summaryEntryCost(m, cpt, imageTokens, resultLimit);
+    const cost = summaryEntryCost(m, cpt, imageTokens, limits);
     if (current.length > 0 && total + cost > maxTokens) {
       chunks.push(current);
       current = [];
@@ -322,7 +436,10 @@ export class Agent {
   currentModelName: string = '';
   /** One client per model, so concurrent agents never thrash a shared client. */
   private clients: Map<string, OpenAI> = new Map();
-  private lastRequestChars = 0;
+  /** requestChars minus base64 payloads — the honest calibration numerator. */
+  private lastTextChars = 0;
+  /** Tokens the request's images cost, priced as imageTokensPerImage each. */
+  private lastImageTokens = 0;
   private toolDefsChars: number | null = null;
   /** Actual prompt tokens of the most recent completed LLM request in this turn (0 = none yet). */
   private lastActualTokens = 0;
@@ -646,7 +763,12 @@ export class Agent {
       iterations++;
       const streamMsgId = this.generateId();
 
-      this.lastRequestChars = requestChars(messages) + this.toolDefsOverheadChars();
+      // The image-free portion of the request is the calibration numerator.
+      // Feeding base64 characters in here is what walked chars/token down to
+      // 3.88 on an image-heavy session, after which every estimate under-counted
+      // the request that followed.
+      this.lastTextChars = requestTextChars(messages) + this.toolDefsOverheadChars();
+      this.lastImageTokens = requestImageCount(messages) * (config.imageTokensPerImage || 1024);
 
       let response;
       // Track whether the failed call had already streamed anything to the UI.
@@ -702,10 +824,12 @@ export class Agent {
 
       if (response.usage?.promptTokens) {
         const before = session.charsPerToken;
-        calibrateFromUsage(session, response.usage.promptTokens, this.lastRequestChars);
+        calibrateFromUsage(session, response.usage.promptTokens, this.lastTextChars, this.lastImageTokens);
         const cpt = resolveCharsPerToken(session, config);
         console.log(
-          `[agent] context: actual=${response.usage.promptTokens} est=${Math.round(this.lastRequestChars / cpt)} ` +
+          `[agent] context: actual=${response.usage.promptTokens} ` +
+          `est=${Math.round(this.lastTextChars / cpt) + this.lastImageTokens} ` +
+          `textchars=${this.lastTextChars} imgtok=${this.lastImageTokens} ` +
           `chars/token=${cpt.toFixed(2)} (was ${before ? before.toFixed(2) : 'n/a'})`,
         );
         this.sendContextUpdate(ws, response.usage.promptTokens, getAgentModel().contextWindow || 64000);
@@ -779,13 +903,23 @@ export class Agent {
           messages.push(assistEntry);
 
           const isExtBrowserShot = toolCall.name === 'ext_browser' && !!toolCall.parameters && (toolCall.parameters.action === 'screenshot' || toolCall.parameters.action === 'axScreenshot');
-          if (toolCall.status === 'completed' && (toolCall.name === 'desktop_screenshot' || toolCall.name === 'desktop_snapshot_region' || isExtBrowserShot)) {
+          // Anything whose payload IS an image must go out as a vision part, not
+          // as a plain-text tool message. Only three tools were injected before,
+          // so browser_screenshot, view_image and desktop_viewport base64 went out
+          // as text: ~133k real tokens for a 200k-char blob (base64 runs at ~1.5
+          // chars/token) while the estimator charged it 200k/4.9 = 40k. That 3.3x
+          // under-count is what reached the provider as prompt (332188 tokens).
+          if (wantsVisionInjection(toolCall)) {
             const shotCaption = isExtBrowserShot
               ? "Here is the screenshot of the page in the user's browser:"
-              : 'Here is the desktop screenshot I captured:';
+              : toolCall.name === 'view_image'
+                ? 'Here is the image I read from disk:'
+                : toolCall.name === 'browser_screenshot'
+                  ? 'Here is the browser screenshot I captured:'
+                  : 'Here is the desktop screenshot I captured:';
             messages.push({
               role: 'user',
-              content: buildMultimodalContent(shotCaption, [`data:image/png;base64,${toolCall.result}`]),
+              content: buildMultimodalContent(shotCaption, [visionPayload(toolCall)]),
             });
           } else {
             messages.push({
@@ -2017,11 +2151,22 @@ export class Agent {
           result: toolCall.result,
           status: toolCall.status,
         });
-        messages.push({
-          role: 'tool',
-          tool_call_id: toolCall.id,
-          content: this.contextToolResult(toolCall, childConfig),
-        });
+        // Same rule as the main loop: a payload that IS an image goes out as a
+        // vision part, never as a plain-text tool message. contextToolResult now
+        // folds base64 to a note, so without this branch sub-agents (e.g. one
+        // inspecting a screenshot) would never see the image at all.
+        if (wantsVisionInjection(toolCall)) {
+          messages.push({
+            role: 'user',
+            content: buildMultimodalContent('Here is the image captured by this tool call:', [visionPayload(toolCall)]),
+          });
+        } else {
+          messages.push({
+            role: 'tool',
+            tool_call_id: toolCall.id,
+            content: this.contextToolResult(toolCall, childConfig),
+          });
+        }
       }
     }
 
@@ -2403,7 +2548,15 @@ export class Agent {
   /** The copy of a tool result that enters the context (and therefore history). */
   private contextToolResult(toolCall: ToolCall, config: any): string {
     const full = toolCall.result || '';
-    if (IMAGE_RESULT_TOOLS.has(toolCall.name) || isImageResult(full)) return full;
+    // Never let a raw base64 payload travel as plain text: at base64's ~1.5
+    // chars/token one 900px screenshot is ~133k real tokens, and the char-based
+    // estimate charges it ~40k — a 3x under-count that puts the provider over
+    // its window with the guard still reporting headroom. Images reach the model
+    // through the multimodal injection in the tool loops instead; this is the
+    // text slot, so it gets the note.
+    if (IMAGE_RESULT_TOOLS.has(toolCall.name) || isImageResult(full)) {
+      return imageResultPlaceholder(toolCall.name, full);
+    }
     return capToolResult(toolCall.name, toolCall.parameters, full, this.storedResultLimit(config));
   }
 
@@ -2669,7 +2822,9 @@ export class Agent {
       : undefined;
 
     const beforeTokens = this.estimateSessionTokens(session, config);
-    const resultLimit = Math.min(this.storedResultLimit(config), 8000);
+    // Single source of truth for both the chunk cost model and the payload that
+    // actually gets sent; they must use the same limits or they drift apart.
+    const limits = summaryLimits(this.storedResultLimit(config));
 
     // Single place that emits the start signal: every compaction path (turn-
     // start guard, per-iteration guard, manual client trigger) funnels through
@@ -2682,7 +2837,7 @@ export class Agent {
     });
 
     try {
-      const summary = await this.summarizeForAnchor(toSummarize, prevSummary, cm, ctxWindow, resultLimit, cpt, imageTokens);
+      const summary = await this.summarizeForAnchor(toSummarize, prevSummary, cm, ctxWindow, limits, cpt, imageTokens, ws, session.id);
       if (!summary) {
         return 'The summarizer produced no output.';
       }
@@ -2739,45 +2894,135 @@ export class Agent {
 
   /**
    * Summarize into the anchor, staging the work when the history alone would
-   * not fit in one request â€” otherwise the summarizer 400s and nothing compacts.
+   * not fit in one request — otherwise the summarizer 400s and nothing compacts.
+   *
+   * The whole point of staging is that the summarizer request itself must fit
+   * the model window. Production showed a single stage reaching the provider as
+   * prompt (406819 tokens) against a 128k-token chunk budget, which killed
+   * compaction outright and left the session stuck. Every request built here is
+   * therefore measured at a pessimistic ratio and, if it would not fit, the
+   * history is split further and the partials folded back in bounded rounds.
    */
   private async summarizeForAnchor(
     messages: Message[],
     prevSummary: string | undefined,
     cm: any,
     ctxWindow: number,
-    resultLimit: number,
+    limits: SummaryLimits,
     cpt: number,
     imageTokens: number,
+    ws: WebSocket,
+    sessionId: string,
   ): Promise<string> {
-    const budget = Math.floor(ctxWindow * (cm.stagedSummaryBudget ?? 0.5));
-    const overhead = textTokens(SUMMARY_TEMPLATE, cpt) + (prevSummary ? textTokens(prevSummary, cpt) : 0) + 300;
-    const chunks = chunkByBudget(messages, Math.max(2000, budget - overhead), cpt, imageTokens, resultLimit);
+    // Bounded fan-in means compaction is now several model round-trips, so
+    // the client's watchdog (which only sees compact-start/compacted) would
+    // expire mid-compaction and the "Compacting context" bubble would vanish
+    // while work is still in flight. Each round-trip re-arms it.
+    let stage = 0;
+    let stageTotal = 0;
+    const progress = () => {
+      stage++;
+      this.sendToClient(ws, 'context:compact-progress', {
+        sessionId,
+        stage,
+        stageTotal,
+        elapsed: true,
+      });
+    };
+    // Response room is not free: llama.cpp counts prompt + max_tokens against
+    // the window, so a summarizer budget that ignores its own completion is
+    // rejected before it can answer.
+    const allowance = this.summaryAllowance(ctxWindow, cm);
+    // One rate for both the chunker and the last-minute clamp in runSummaryRequest.
+    // Pricing at a pessimistic chars/token (calibrated rate / factor) is what
+    // makes the clamp a genuine safety net rather than a routine content-loss
+    // path: if the two measured at different rates, a full chunk would trip the
+    // clamp and have its middle silently dropped on nearly every compaction.
+    const budgetCpt = cpt / SUMMARY_SAFETY_FACTOR;
+    const overhead = textTokens(SUMMARY_TEMPLATE, budgetCpt) + (prevSummary ? textTokens(prevSummary, budgetCpt) : 0) + 300;
+    const chunkBudget = Math.max(4000, allowance - SUMMARY_MAX_OUTPUT_TOKENS - SUMMARY_OVERHEAD_TOKENS - overhead);
+
+    let chunks = chunkByBudget(messages, chunkBudget, budgetCpt, imageTokens, limits);
+    stageTotal = chunks.length;
 
     if (chunks.length <= 1) {
-      return this.runSummaryRequest(this.summaryEntries(messages, resultLimit), buildAnchor(prevSummary));
+      progress();
+      return this.runSummaryRequest(this.summaryEntries(messages, limits), buildAnchor(prevSummary), allowance, budgetCpt);
     }
 
-    console.log(`[agent] staging compaction across ${chunks.length} chunks`);
+    console.log(`[agent] staging compaction across ${chunks.length} chunks (allowance=${allowance}/${ctxWindow})`);
     const partials: string[] = [];
     for (const chunk of chunks) {
-      const partial = await this.runSummaryRequest(this.summaryEntries(chunk, resultLimit), CREATE_ANCHOR);
+      progress();
+      const partial = await this.runSummaryRequest(this.summaryEntries(chunk, limits), CREATE_ANCHOR, allowance, budgetCpt);
       if (partial) partials.push(partial);
     }
     if (partials.length === 0) return '';
 
-    const merged = partials
-      .map((p, i) => `<partial-summary index="${i + 1}">\n${p}\n</partial-summary>`)
-      .join('\n\n');
-    return this.runSummaryRequest([{ role: 'user', content: merged }], buildAnchor(prevSummary));
+    // Fold the partials in bounded rounds instead of one big merge: n partials
+    // of up to 4096 tokens each can itself outrun the allowance, so the fan-in
+    // is chosen from the allowance and only the final call updates the anchor.
+    const fanIn = Math.max(2, Math.floor((allowance - 1200) / SUMMARY_MAX_OUTPUT_TOKENS));
+    let round = partials;
+    let guard = 0;
+    while (round.length > 1 && guard++ < 6) {
+      const next: string[] = [];
+      for (let i = 0; i < round.length; i += fanIn) {
+        const group = round.slice(i, i + fanIn);
+        if (group.length === 1) {
+          next.push(group[0]);
+          continue;
+        }
+        const merged = group
+          .map((p, k) => `<partial-summary index="${k + 1}">\n${p}\n</partial-summary>`)
+          .join('\n\n');
+        progress();
+        const folded = await this.runSummaryRequest([{ role: 'user', content: merged }], CREATE_ANCHOR, allowance, budgetCpt);
+        // A failed fold must not silently discard the partials it was fed.
+        next.push(folded || merged);
+      }
+      // Safety: if folds keep failing the merged text only grows; stop rather
+      // than loop on a request the provider will not accept.
+      if (next.length >= round.length) break;
+      round = next;
+    }
+
+    const asEntries = round.map((p, i) => ({
+      role: 'user',
+      content: `<partial-summary index="${i + 1}">\n${p}\n</partial-summary>`,
+    }));
+    // runSummaryRequest measures and clamps the payload itself, so a survivor
+    // that outgrew the allowance is trimmed there rather than here.
+    progress();
+    const anchor = await this.runSummaryRequest(asEntries, buildAnchor(prevSummary), allowance, budgetCpt);
+    return anchor || round[0];
   }
 
+  /**
+   * Prompt room available to a summarization request, with its own completion
+   * and template already subtracted. Never a fixed fraction of the window
+   * taken at face value: at 256k with a 4096-token completion the old 0.5 budget
+   * plus template overhead could still be handed to the provider as an
+   * oversized request once image payloads were mis-measured.
+   */
+  private summaryAllowance(ctxWindow: number, cm: any): number {
+    const share = typeof cm?.stagedSummaryBudget === 'number' ? cm.stagedSummaryBudget : 0.5;
+    const bounded = Math.max(0.05, Math.min(0.5, share));
+    const shareBudget = Math.floor(ctxWindow * bounded);
+    // The completion is charged against the window too, and so is the template.
+    const reserve = SUMMARY_MAX_OUTPUT_TOKENS + SUMMARY_OVERHEAD_TOKENS + 1000;
+    return Math.max(8000, Math.min(shareBudget, ctxWindow - reserve));
+  }
+
+
   /** Tool results are included: they are usually the substance being compacted. */
-  private summaryEntries(messages: Message[], resultLimit: number): Array<Record<string, any>> {
+  private summaryEntries(messages: Message[], limits: SummaryLimits): Array<Record<string, any>> {
     const entries: Array<Record<string, any>> = [];
     for (const m of messages) {
-      const entry: Record<string, any> = { role: m.role, content: m.content || '' };
-      if (m.reasoningContent) entry.reasoning_content = m.reasoningContent;
+      // The same per-entry ceiling the cost model priced, so the payload can
+      // never exceed the measurement that put it in this chunk.
+      const entry: Record<string, any> = { role: m.role, content: capSummaryText(m.content, limits.entryLimit) };
+      if (m.reasoningContent) entry.reasoning_content = capSummaryText(m.reasoningContent, limits.entryLimit);
       if (m.toolCalls?.length) {
         entry.tool_calls = m.toolCalls.map(tc => ({
           id: tc.id,
@@ -2788,12 +3033,9 @@ export class Agent {
       entries.push(entry);
       for (const tc of m.toolCalls || []) {
         if (tc.result) {
-          // capToolResult passes image payloads through untouched, so a raw
-          // base64 screenshot would flood the summarization request. Fold it
-          // to the same compact note the transcript uses.
-          const summarized = (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(tc.result))
-            ? imageResultPlaceholder(tc.name, tc.result)
-            : capToolResult(tc.name, tc.parameters, tc.result, resultLimit);
+          // Identical text to what summaryEntryCost priced, and capToolResult
+          // never lets a raw image payload through as base64 any more.
+          const summarized = summaryResultText(tc, limits);
           entries.push({
             role: 'tool',
             tool_call_id: tc.id,
@@ -2805,7 +3047,59 @@ export class Agent {
     return entries;
   }
 
-  private async runSummaryRequest(history: Array<Record<string, any>>, anchor: string): Promise<string> {
+  /**
+   * One summarization round-trip, with the request sanitised, measured and
+   * clamped to the model allowance immediately before it is sent. This is the
+   * last line of defence: a chunker that mis-measures an image payload can no
+   * longer hand the provider a request it will reject — a summarizer 400 was
+   * killing compaction outright, leaving the session stuck with no way to shrink.
+   */
+  private async runSummaryRequest(
+    history: Array<Record<string, any>>,
+    anchor: string,
+    allowance: number,
+    budgetCpt: number,
+  ): Promise<string> {
+    // Defensive re-sanitise: no base64 may survive into a summary request.
+    // Only the image substitution happens here — per-entry size is NOT re-capped,
+    // because summaryEntries already capped transcript history while fold entries
+    // legitimately carry many partials. Total request size is bounded by the
+    // clamp below, which is the real guard. tool_calls / reasoning_content /
+    // tool_call_id are preserved exactly (spreads), so assistant entries never
+    // orphan the tool messages that follow them.
+    const clean: Array<Record<string, any>> = history.map((m) => {
+      const flat = this.joinContent(m);
+      if (isImageResult(flat)) {
+        return { ...m, content: `[image payload (${flat.length} chars of base64) omitted from summarization]` };
+      }
+      // Flatten multimodal arrays to their text so the measurement below counts
+      // characters, not array length (which would under-measure the request).
+      return typeof m.content === 'string' ? m : { ...m, content: flat };
+    });
+    // Include every field that becomes prompt text, not just content — the
+    // tool_calls JSON and reasoning replay are part of what the provider counts.
+    const chars = clean.reduce((n, m) => n
+      + m.content.length
+      + (m.reasoning_content?.length || 0)
+      + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0);
+    const worstCaseTokens = Math.ceil(chars / budgetCpt);
+    const clampAllowance = allowance - SUMMARY_OVERHEAD_TOKENS;
+    if (worstCaseTokens + SUMMARY_MAX_OUTPUT_TOKENS > clampAllowance) {
+      const keepChars = Math.max(2000, Math.floor((clampAllowance - SUMMARY_MAX_OUTPUT_TOKENS) * budgetCpt));
+      const head = Math.floor(keepChars * 0.7);
+      const tail = keepChars - head;
+      const joined = clean.map((m) => m.content).join('\n\n');
+      console.log(`[agent] summarizer request clamped: ~${worstCaseTokens} tokens -> ${keepChars} chars kept`);
+      // Keep the beginning and the end of the whole transcript — the middle is
+      // what goes stale first, while the ends carry the task framing and the
+      // most recent facts the anchor needs.
+      clean.splice(0, clean.length, {
+        role: 'user',
+        content: `Clamped context (${chars} chars total, showing first ${head} and last ${tail}):\n` +
+          `${joined.slice(0, head)}\n…[${Math.max(0, chars - keepChars)} chars omitted]…\n${joined.slice(-tail)}`,
+      });
+    }
+
     const openai = this.getOpenAI();
     const agentCfg = getAgentModel();
     const response = await withModelLoadRetry(
@@ -2813,15 +3107,26 @@ export class Agent {
         model: agentCfg.model,
         messages: [
           { role: 'system', content: 'You are an anchored context summarization assistant for coding sessions.' },
-          ...(history as any[]),
+          ...(clean as any[]),
           { role: 'user', content: [anchor, SUMMARY_TEMPLATE].join('\n\n') },
         ],
-        max_tokens: 4096,
+        max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
         stream: false,
       }),
       2, 3000, 'context compaction',
     );
     return response.choices?.[0]?.message?.content || '';
+  }
+
+  /** Flattens a multimodal content array into the text it carries. */
+  private joinContent(m: Record<string, any>): string {
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      return (m.content as any[])
+        .map((p: any) => (typeof p?.text === 'string' ? p.text : JSON.stringify(p ?? '')))
+        .join('\n');
+    }
+    return m.content == null ? '' : String(m.content);
   }
 
   private sendToClient(ws: WebSocket, type: string, data: any): void {

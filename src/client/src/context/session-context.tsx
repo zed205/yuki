@@ -1165,6 +1165,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
 
     unsubs.push(
+      on('context:compact-progress', (data) => {
+        const cd = data as { sessionId?: string };
+        const sid = currentSessionRef.current;
+        if (sid && cd.sessionId && cd.sessionId !== sid) return;
+        // Bounded fan-in turns one compaction into several model round-trips;
+        // each one re-arms the watchdog so the "Compacting context" bubble does
+        // not disappear while work is still in flight.
+        if (compactingRef.current) beginCompactionIndicator();
+      }),
+    );
+
+    unsubs.push(
       on('context:compacted', (data) => {
         setCompactState('done');
 
