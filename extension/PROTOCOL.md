@@ -99,12 +99,17 @@ All methods resolve to a `result` object unless noted. Errors return `ok:false`.
 | --- | --- | --- |
 | `screenshot` | `{ tabId?, fullPage?=false, maxHeight?=8000 }` | `{ data: <raw base64>, mimeType: "image/png", fullPage, width?, height?, scale?, slices?, cssHeight?, truncated?, fixedHidden? }` |
 | `eval` | `{ script, tabId?, awaitPromise?=true }` | `{ value, type }` or `{ exception: true, text }` |
-| `axTree` | `{ tabId? }` | `{ tree: <indented text> }` |
-| `visibleElements` | `{ tabId? }` | `{ elements: [{ tag, text, role, href, x, y, width, height }] }` |
-| `links` | `{ tabId? }` | `{ links: [{ href, text }] }` |
-| `text` | `{ tabId? }` | `{ text }` |
-| `html` | `{ selector?, tabId? }` | `{ html }` |
-| `pageStructure` | `{ tabId? }` | `{ title, url, readyState, headings[], linkCount, formCount, captcha }` |
+| `axTree` | `{ tabId?, role?, name?, interestingOnly?, maxDepth?, limit?, verbose? }` | see the AX section below |
+| `visibleElements` | `{ tabId? }` | `{ elements: [{ tag, text, role, href, x, y, width, height, shadow? }] }` — **shadow-piercing**; `shadow` names the web component when set |
+| `links` | `{ tabId? }` | `{ links: [{ href, text }] }` — shadow-piercing |
+| `text` | `{ tabId? }` | `{ text }` — `innerText` across every open shadow root (a closed root's text is invisible to page JS, as it is to a screen reader) |
+| `html` | `{ selector?, tabId? }` | `{ html, shadow? }` — deep query; `shadow` names the component the fragment came from |
+| `pageStructure` | `{ tabId? }` | `{ title, url, readyState, headings[], linkCount, formCount, shadowRoots, customElements[], captcha }` — `shadowRoots`/`customElements` reveal web components hiding content from a DOM scraper |
+
+All selector-based reads above run through `DEEP_QUERY_BODY`'s `__q`/`__qa`, which try the
+light DOM **first** (so a page that answers `document.querySelector` behaves identically)
+and only then walk open shadow roots. A closed root is opaque to page JS by design and is
+indistinguishable from "no shadow root", so an element inside one simply reports as not found.
 
 ### Input (CDP)
 | method | params | result |
@@ -113,9 +118,11 @@ All methods resolve to a `result` object unless noted. Errors return `ok:false`.
 | `fill` | `{ selector?, value, clear?=true }` | `{ filled, selector, value }` (focus → select-all → insertText) |
 | `type` | `{ selector?, text }` | `{ typed, text }` (insertText at cursor) |
 | `key` | `{ key, code?, modifiers?=0, text? }` | `{ pressed, modifiers }` (keyDown+keyUp) |
-| `hover` | `{ selector?, x?, y? }` | `{ hovered, x, y }` |
+| `hover` | `{ elementIndex \| selector \| x,y }` | `{ hovered, x, y, element?, elementIndex? }` — `elementIndex` (from `axTree`) measures the node's box centre, so hover reaches the same elements every other AX action does (menus, tooltips, hover-only toolbars) |
 | `scroll` | `{ direction?, dx?, dy?, amount?=300, x?, y? }` | `{ scrolled, dx, dy }` (mouseWheel; `top`/`bottom` jump) |
-| `scrollTo` | `{ selector }` | `{ scrolledTo }` |
+| `scrollTo` | `{ selector }` | `{ scrolledTo }` — deep query; throws if the selector matches nothing |
+
+`selector` in every Input row is the same shadow-piercing query as the reads.
 
 CDP key `modifiers` bitmask: `Alt=1, Ctrl=2, Meta/Command=4, Shift=8`.
 
@@ -128,8 +135,7 @@ navigation — re-run `axTree` after the page changes.
 
 | method | params | result |
 | --- | --- | --- |
-| `axTree` | `{ tabId? }` | `{ tree, indexed }` — tree text with `idx=N` markers; `indexed` = count of actionable elements |
-| `axTree` | `{ tabId? }` | `{ tree, indexed }` — tree text with `idx=N` markers; option-role children also carry `option=N` (ordinal among option siblings) and `|selected` / `|disabled` markers |
+| `axTree` | `{ tabId?, role?, name?, interestingOnly?, maxDepth?, limit?=900, verbose? }` | `{ tree, indexed, meta }` — tree text with `idx=N` markers; option-role children also carry `option=N` (ordinal among option siblings) and `|selected` / `|disabled` markers. **Filters:** `role` (exact AX role, case/spacing-insensitive), `name` (case-insensitive substring of the accessible name — matching nodes print with their whole subtree), `interestingOnly` (actionable + ancestors only), `maxDepth`, `verbose:true` (disable pruning). `meta` = `{ total, shown, actionable, indexed, dropped:{noise,filtered,depth,limit}, truncated, limit, filter, interestingOnly }`. **Truncation is a line budget, not a char cut:** nothing past the cut is indexed, and `meta.truncated` / the printed footer say so — so the tree and its indices can never disagree (gap #21). |
 | `axClick` | `{ elementIndex, button?='left', clickCount?=1, force?, attempts?=3 }` | `{ clicked, x, y, elementIndex, role, button, clickCount, hitTested, attempts, forced?, pointerEventsNone?, obscured? }` — runs `AX_HIT_TEST_HELPER` first (actionability reasons + `elementFromPoint` candidate probing, re-scrolling up to 5 attempts), then clicks the point that resolves to the element. A blocked click **throws naming the covering element**; `force:true` clicks the point anyway. |
 | `axSetValue` | `{ elementIndex, value }` | `{ set, elementIndex, role, value, kind, option? }` — in-page semantic setter via `DOM.resolveNode`+`Runtime.callFunctionOn(userGesture)`; handles checkbox/radio/**select (incl. `<select multiple>` via an array or `"a, b"` string)**/text/textarea/contenteditable. `option` reports the option(s) that landed. |
 | `axSelectOption` | `{ elementIndex, optionIndex? \| option? \| value?, button?, clickCount? }` | `{ selected, elementIndex, role, option: { index, label, value, selectValue, multiple, selectedCount } }` — picks by ordinal, label or value; the AX node may itself be the `<option>`. Any failure lists `Available options: 0:"Apple"(value=apple) …`. ARIA widgets fall back to a trusted click and say what to click next. |
@@ -143,10 +149,16 @@ navigation — re-run `axTree` after the page changes.
 ### Monitoring (CDP, best-effort)
 | method | params | result |
 | --- | --- | --- |
-| `network` | `{ tabId?, limit?=50, clear?=false }` | `{ requests: [{ url, method, status, type, finished }] }` |
+| `network` | list: `{ tabId?, filter?, status?, method?, xhr?, limit?=50, clear? }` | `{ requests: [{ n, id, url, method, status, type, mimeType?, size?, ms?, fromCache?, errorText?, bodyAvailable }], matched, scanned, note }` — `n` is a 1-based handle over the *filtered* list, `id` the CDP requestId. |
+| `network` | body: `{ bodyOf:"<id>" \| bodyFor:<n>, maxChars?=20000, filter?… }` | `{ body, requestId, url, status, mimeType, bytes, encoding, binaryNote?, truncated?, totalChars, maxChars, resolvedFrom? }` — `Network.getResponseBody` on a recorded request. `bodyFor` accepts a negative index (−1 = newest). A base64/binary body is described, not dumped. The most useful action on a logged-in SPA: read the JSON the page already fetched, in the user's own session. |
+| `network` | HAR: `{ har:true, filter?, status?, method?, xhr? }` | `{ har, entries, scanned }` — a HAR 1.2 log built from the event buffer (bodies and sub-`wait` timings are not observable from events, so that is stated in the log rather than invented). |
 | `console` | `{ tabId?, limit?=50 }` | `{ messages: [{ level, text }] }` |
 
 `network`/`console` buffer recent entries per attached tab (capped at 500 each).
+Traffic is only captured **while the debugger is attached**, so navigate/reload after
+`attach` (or any action that auto-attaches) before listing. Chrome keeps response bodies
+in a **bounded** cache and drops streamed/blob responses, so read a body soon after it
+arrives; the failure message says so and points at `eval` + `fetch` as the fallback.
 
 ### Screenshots: why they are stitched
 Chrome 158 **ignores `captureBeyondViewport`** and its `clip` rectangle is unusable:
@@ -178,7 +190,7 @@ So the extension never relies on `clip`:
 | --- | --- | --- |
 | `dialogList` | `{ tabId? }` | `{ open: [{ tabId, type, message, defaultPrompt, url, openMs }], recent: [{ tabId, type, message, action, at }] }` |
 | `handleDialog` | `{ action: "accept"\|"dismiss", promptText?, tabId? }` | `{ handled, action, type, message, promptText?, tabId }` |
-| `waitFor` | `{ condition: "element"\|"text"\|"url"\|"networkIdle"\|"load"\|"dialog", selector?, state?="visible", text?, url?, regex?, exact?, dialogType?, timeoutMs?=5000, intervalMs?=150, idleMs?=500, tabId? }` | `{ ok: true, condition, waitedMs, detail, tabId }` — throws on timeout |
+| `waitFor` | `{ condition: "element"\|"text"\|"url"\|"networkIdle"\|"load"\|"dialog", selector?, state?="visible", text?, url?, regex?, exact?, dialogType?, timeoutMs?=5000, intervalMs?=150, idleMs?=500, tabId? }` | `{ ok: true, condition, waitedMs, detail, shadow?, tabId }` — throws on timeout. For `condition:"element"`, `shadow` names the web component the element was found inside, so an in-component match is distinguishable from a light-DOM one. |
 
 Dialogs are captured from the `Page.javascriptDialogOpening` CDP event (the `Page`
 domain is enabled on attach) and cleared on `Page.javascriptDialogClosed`. While a

@@ -86,6 +86,24 @@ const AX_SETTABLE_ROLES = new Set([
   'listbox', 'menu',
 ]);
 
+// Roles that are layout/text scaffolding rather than something a caller reads
+// or acts on. Chrome emits them in quantity (every text run is a StaticText
+// wrapping an InlineTextBox), and they are what made whole-page trees eat the
+// context window. They can never carry an idx= (they are not actionable), so
+// dropping one costs nothing but indentation context.
+const AX_NOISE_ROLES = new Set([
+  'generic', 'genericcontainer', 'none', 'paragraph', 'statictext',
+  'inlinetextbox', 'linebreak', 'embeddedobject', 'image', 'svgroot',
+  'graphics-document', 'graphics-symbol', 'scrollarea', 'contents',
+]);
+
+// axTree defaults. Tree limit is a *line* budget, deliberately separate from
+// the server's character cap (see the double-truncation note in
+// docs/codex-browser-gap.md #21): a line budget is what keeps every actionable
+// element visible, which a char cut cannot promise.
+const AX_TREE_DEFAULT_LIMIT = 900;
+const AX_TREE_MAX_LIMIT = 5000;
+
 // ---- tiny helpers ----------------------------------------------------------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function truncate(s, n) { s = String(s); return s.length > n ? s.slice(0, n) + '\u2026' : s; }
@@ -378,10 +396,133 @@ function resolveKey(name) {
   return { key: k, code: k, vk: 0 };
 }
 
-function focusExpr(selector) {
-  return '(function(){ var el = document.querySelector(' + jstr(selector) + '); ' +
-    'if (!el) throw new Error("Element not found: " + ' + jstr(selector) + '); ' +
-    'el.scrollIntoView({ block: "center" }); if (el.focus) el.focus(); return true; })()';
+// ---- shadow-DOM-piercing selector helpers (gap #11) ------------------------
+/**
+ * Page-side deep query, injected **verbatim** into every selector-based command
+ * so there is one definition and no chance of drift (same discipline as
+ * AX_SET_VALUE_HELPER / AX_AUTOFILL_BODY).
+ *
+ * Why this exists: the AX layer already reaches inside web components (a
+ * backendNodeId + quads do not care about frames of reference), but every
+ * selector-based command used document.querySelector, which stops dead at a
+ * shadow boundary. The result was the confusing pair "axClick worked, fill did
+ * nothing".
+ *
+ * Order matters: light DOM is tried **first**, so a page that answers
+ * document.querySelector behaves exactly as before and a deep match can never
+ * silently win. Only **open** shadow roots are walkable — a closed root is
+ * opaque to page JS by design, and is indistinguishable from "no shadow root"
+ * (there is no probe for it), so a missing element inside one simply reports
+ * as not found. __shadowPath() is the honest counterpart: when an element IS
+ * found, it names the component it lives in.
+ */
+const DEEP_QUERY_BODY = `
+  function __roots() {
+    var out = [document], i = 0;
+    while (i < out.length) {
+      var r = out[i++], all;
+      try { all = r.querySelectorAll('*'); } catch (e) { continue; }
+      for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) out.push(all[j].shadowRoot); }
+    }
+    return out;
+  }
+  function __bad(sel) { throw new Error("invalid selector: " + sel); }
+  function __q(sel) {
+    var near = null;
+    try { near = document.querySelector(sel); } catch (e) { __bad(sel); }
+    if (near) return near;
+    var roots = __roots();
+    for (var i = 1; i < roots.length; i++) {
+      var got;
+      try { got = roots[i].querySelector(sel); } catch (e) { continue; }
+      if (got) return got;
+    }
+    return null;
+  }
+  function __qa(sel) {
+    var hits = [], roots = __roots();
+    for (var i = 0; i < roots.length; i++) {
+      var got;
+      try { got = roots[i].querySelectorAll(sel); } catch (e) { __bad(sel); }
+      for (var j = 0; j < got.length; j++) hits.push(got[j]);
+    }
+    return hits;
+  }
+  // getElementById, scoped to the tree the referrer lives in. "for=" and
+  // aria-labelledby resolve inside the same shadow root as the referrer, never
+  // across the document — so a global document.getElementById is wrong here.
+  function __id(id, from) {
+    var root = from && from.getRootNode ? from.getRootNode() : document;
+    if (!root || !root.getElementById) return document.getElementById(id);
+    return root.getElementById(id);
+  }
+  // "inside <my-widget> / <x-panel>" for the element's shadow ancestry, or ""
+  // when it is plain light DOM. Reported so the caller knows the answer came
+  // from a component rather than guessing why a selector "worked elsewhere".
+  function __shadowPath(el) {
+    var bits = [], n = el, guard = 0;
+    while (n && guard++ < 30) {
+      var root = n.getRootNode ? n.getRootNode() : null;
+      if (!root || root === document) break;
+      var host = root.host || null;
+      if (!host) break;
+      bits.unshift("<" + String(host.tagName || "node").toLowerCase() + ">" + (host.id ? "#" + host.id : ""));
+      n = host;
+    }
+    return bits.join(" ");
+  }
+  // innerText across every root we can reach. A closed root's text is invisible
+  // to page JS (as it is to a screen reader), so it is genuinely absent here.
+  // Only the outermost elements of each shadow root are read so nested roots do
+  // not repeat their host's content, and an exact-substring check skips content
+  // already counted in the light DOM (a slotted node is still a document node).
+  function __inner() {
+    var joined = document.body ? (document.body.innerText || "") : "";
+    var roots = __roots();
+    for (var j = 1; j < roots.length; j++) {
+      var sr = roots[j], kids;
+      try { kids = sr.querySelectorAll("*"); } catch (e) { continue; }
+      for (var k = 0; k < kids.length; k++) {
+        var el = kids[k];
+        // Skip anything that a parent inside THIS shadow root already covered.
+        var p = el.parentElement;
+        if (p && p.getRootNode() === sr) continue;
+        var txt = el.innerText;
+        if (!txt || joined.indexOf(txt) !== -1) continue;
+        joined += "\\n" + txt;
+      }
+    }
+    return joined;
+  }`;
+
+/**
+ * Run `body` in the page with the deep-query helpers in scope. Values are
+ * passed as `args` (bound to a0, a1, …) rather than interpolated, so a selector
+ * or needle containing quotes cannot break the expression.
+ */
+async function pageEval(tabId, body, args, throwOnException) {
+  const n = args ? args.length : 0;
+  const sig = Array.from({ length: n }, (_, i) => 'a' + i).join(', ');
+  const expression = '(function(' + sig + '){' + DEEP_QUERY_BODY + ' ' + body + ' })(' +
+    (args || []).map((a) => jstr(a)).join(',') + ')';
+  const res = await cdp(tabId, 'Runtime.evaluate', { expression, returnByValue: true });
+  if (res && res.exceptionDetails && throwOnException) {
+    const d = res.exceptionDetails;
+    throw new Error((d.exception && d.exception.description) || d.text || 'Page evaluation failed');
+  }
+  if (res && res.exceptionDetails) return undefined;
+  return res && res.result ? res.result.value : undefined;
+}
+
+/**
+ * Same, but resolves `selector` first and binds the result to `el` (throwing
+ * the standard "Element not found" when nothing matches). This is the shape
+ * almost every selector-based action wants.
+ */
+async function pageEvalEl(tabId, selector, body, throwOnException) {
+  return pageEval(tabId,
+    'var el = __q(a0); if (!el) throw new Error("Element not found: " + a0); ' + body,
+    [selector], throwOnException !== false);
 }
 
 // ---- command implementations ----------------------------------------------
@@ -621,26 +762,32 @@ async function setScroll(tabId, x, y) {
  * stitched slice. `visibility:hidden` keeps the layout intact.
  */
 async function setFixedVisibility(tabId, hide) {
-  const expr = '(function(hide){' +
-    'var els = document.querySelectorAll("body *"), n = 0;' +
-    'for (var i = 0; i < els.length; i++) {' +
-    '  var el = els[i], cs = getComputedStyle(el);' +
-    '  if (cs.position !== "fixed" && cs.position !== "sticky") continue;' +
-    '  if (hide) {' +
-    '    if (el.hasAttribute("data-yuki-vis")) continue;' +
-    '    el.setAttribute("data-yuki-vis", el.style.visibility || "");' +
-    '    el.style.visibility = "hidden"; n++;' +
-    '  } else {' +
-    '    if (!el.hasAttribute("data-yuki-vis")) continue;' +
-    '    el.style.visibility = el.getAttribute("data-yuki-vis");' +
-    '    el.removeAttribute("data-yuki-vis"); n++;' +
-    '  }' +
-    '}' +
-    'return n;' +
-    '})(' + (hide ? 'true' : 'false') + ')';
+  // Deep query: a sticky header inside a web component would otherwise repeat
+  // in every stitched slice, which is exactly what this function exists to stop.
   try {
-    const r = await cdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
-    return (r && r.result && r.result.value) || 0;
+    return (await pageEval(tabId,
+      'var roots = __roots(), els = [];' +
+      'for (var ri = 0; ri < roots.length; ri++) {' +
+      '  var scope = roots[ri];' +
+      '  var sel = (ri === 0) ? "body *" : "*";' +
+      '  var got; try { got = scope.querySelectorAll(sel); } catch (e) { continue; }' +
+      '  for (var z = 0; z < got.length; z++) els.push(got[z]);' +
+      '}' +
+      'var n = 0;' +
+      'for (var i = 0; i < els.length; i++) {' +
+      '  var el = els[i], cs = getComputedStyle(el);' +
+      '  if (cs.position !== "fixed" && cs.position !== "sticky") continue;' +
+      '  if (a0) {' +
+      '    if (el.hasAttribute("data-yuki-vis")) continue;' +
+      '    el.setAttribute("data-yuki-vis", el.style.visibility || "");' +
+      '    el.style.visibility = "hidden"; n++;' +
+      '  } else {' +
+      '    if (!el.hasAttribute("data-yuki-vis")) continue;' +
+      '    el.style.visibility = el.getAttribute("data-yuki-vis");' +
+      '    el.removeAttribute("data-yuki-vis"); n++;' +
+      '  }' +
+      '}' +
+      'return n;', [!!hide])) || 0;
   } catch {
     return 0;
   }
@@ -828,18 +975,18 @@ async function waitCheck(tabId, condition, p) {
   let expr;
   if (condition === 'element') {
     const state = String(p.state || 'visible').toLowerCase();
-    expr = '(function(){ var el = document.querySelector(' + jstr(p.selector) + '); ' +
-      'if (!el) return { found: false }; var r = el.getBoundingClientRect(); var s = getComputedStyle(el); ' +
-      'var visible = r.width > 1 && r.height > 1 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) > 0; ' +
-      'return { found: true, visible: visible, text: ((el.innerText || el.value || "") + "").trim().slice(0, 120) }; })()';
     try {
-      const res = await cdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
-      const v = (res && res.result && res.result.value) || { found: false };
-      const ok = state === 'attached' ? v.found
-        : state === 'hidden' ? (v.found && !v.visible)
-          : state === 'detached' ? !v.found
-            : (v.found && v.visible);
-      return { ok: !!ok, detail: v.found ? (v.visible ? 'visible: "' + truncate(v.text, 80) + '"' : 'present but hidden') : 'not in DOM' };
+      const v = await pageEval(tabId,
+        'var el = __q(a0); if (!el) return { found: false }; var r = el.getBoundingClientRect(); var s = getComputedStyle(el); ' +
+        'var visible = r.width > 1 && r.height > 1 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) > 0; ' +
+        'return { found: true, visible: visible, shadow: __shadowPath(el), text: ((el.innerText || el.value || "") + "").trim().slice(0, 120) };',
+        [p.selector]);
+      const vv = v || { found: false };
+      const ok = state === 'attached' ? vv.found
+        : state === 'hidden' ? (vv.found && !vv.visible)
+          : state === 'detached' ? !vv.found
+            : (vv.found && vv.visible);
+      return { ok: !!ok, detail: vv.found ? (vv.visible ? 'visible: "' + truncate(vv.text, 80) + '"' : 'present but hidden') : 'not in DOM', shadow: vv.shadow || undefined };
     } catch (e) {
       return { ok: false, detail: 'evaluate failed: ' + ((e && e.message) || e) };
     }
@@ -849,13 +996,17 @@ async function waitCheck(tabId, condition, p) {
     const needle = String(p.text == null ? '' : p.text);
     if (!needle) throw new Error('waitFor condition "text" requires text');
     const ci = p.ignoreCase !== false;
-    expr = '(function(){ var t = document.body ? document.body.innerText : ""; ' +
-      'var hay = ' + (ci ? 't.toLowerCase()' : 't') + ', needle = ' + (ci ? 'String(' + jstr(needle) + ').toLowerCase()' : jstr(needle)) + '; ' +
-      'var i = hay.indexOf(needle); return { hit: i !== -1, around: i === -1 ? "" : t.slice(Math.max(0, i - 40), i + needle.length + 40) }; })()';
     try {
-      const res = await cdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
-      const v = (res && res.result && res.result.value) || { hit: false };
-      return { ok: !!v.hit, detail: v.hit ? 'found: "' + truncate(v.around, 120) + '"' : 'text not present' };
+      // innerText is blind to open shadow roots, so "text not present" used to
+      // be a lie on any page built from web components. __qa('') walks every
+      // root we can see; innerText (not textContent) keeps it WYSIWYG, so
+      // display:none subtrees stay excluded.
+      const v = await pageEval(tabId,
+        'var t = __inner(); var hay = ' + (ci ? 't.toLowerCase()' : 't') + ', needle = ' + (ci ? 'String(a0).toLowerCase()' : 'a0') + '; ' +
+        'var i = hay.indexOf(needle); return { hit: i !== -1, around: i === -1 ? "" : t.slice(Math.max(0, i - 40), i + needle.length + 40) };',
+        [needle]);
+      const vv = v || { hit: false };
+      return { ok: !!vv.hit, detail: vv.hit ? 'found: "' + truncate(vv.around, 120) + '"' : 'text not present' };
     } catch (e) {
       return { ok: false, detail: 'evaluate failed: ' + ((e && e.message) || e) };
     }
@@ -902,7 +1053,10 @@ async function waitForCmd(p) {
     const r = await waitCheck(tabId, condition, p);
     if (r.ok) {
       const waitedMs = Date.now() - started;
-      return { ok: true, condition, waitedMs, detail: r.detail, tabId };
+      // Carry the shadow attribution through: "found it" is far less useful if
+      // the caller cannot tell a light-DOM match from one that only became
+      // reachable because the deep query crossed a component boundary.
+      return { ok: true, condition, waitedMs, detail: r.detail, shadow: r.shadow || undefined, tabId };
     }
     if (r.detail) lastDetail = r.detail;
     if (Date.now() - started >= timeoutMs) {
@@ -1072,28 +1226,144 @@ function axNodeValueSettable(node) {
   return false;
 }
 
+function axIsNoiseRole(role) {
+  return AX_NOISE_ROLES.has(String(role || '').toLowerCase());
+}
+
+/** One-line description of a node we skipped, used as a breadcrumb. */
+function axLineBrief(node) {
+  const role = (node.role && node.role.value) || 'node';
+  const name = ((node.name && node.name.value) || '').trim();
+  return role + (name ? ' "' + truncate(name, 40) + '"' : '');
+}
+
+/** Does the node satisfy an explicit role/name filter? opts._text is a RegExp. */
+function axNodeMatchesFilter(node, opts) {
+  if (opts._role && ((node.role && node.role.value) || '').toLowerCase().replace(/[\s_-]/g, '') !== opts._role) return false;
+  if (!opts._text) return true;
+  return opts._text.test(((node.name && node.name.value) || '').trim());
+}
+
+/**
+ * Bottom-up pass over the AX forest deciding what deserves a line.
+ *   .actionable — actionable nodes and their ancestors
+ *   .named      — the above, plus named non-scaffold nodes and their ancestors
+ * An unlabelled wrapper is only interesting because of what hangs off it, which
+ * is why this has to be computed from the leaves up (a top-down rule would keep
+ * every `<div>` on the page).
+ */
+function axUsefulSets(nodes) {
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const action = new Set();
+  const named = new Set();
+  const visiting = new Set();
+  const visit = (node) => {
+    // childIds is a tree in practice, but a cyclic/aliased graph would hang
+    // the worker forever, so guard it.
+    if (visiting.has(node.nodeId)) return;
+    visiting.add(node.nodeId);
+    for (const cid of (node.childIds || [])) {
+      const c = byId.get(cid);
+      if (c) visit(c);
+    }
+    const role = (node.role && node.role.value) || 'node';
+    const hasName = !!(((node.name && node.name.value) || '').trim());
+    // An actionable node is always worth a line. A purely presentational
+    // wrapper is not — but it must still be printed if it is the route to
+    // something that is, which is what the child loop below decides.
+    if (axNodeActionable(node)) { action.add(node.nodeId); named.add(node.nodeId); }
+    for (const cid of (node.childIds || [])) {
+      const c = byId.get(cid);
+      if (!c) continue;
+      if (action.has(c.nodeId)) action.add(node.nodeId);
+      if (named.has(c.nodeId)) named.add(node.nodeId);
+    }
+    if (hasName && !axIsNoiseRole(role)) named.add(node.nodeId);
+  };
+  for (const n of nodes) visit(n);
+  return { actionable: action, named };
+}
+
 /**
  * Capture the accessibility tree and assign a stable element_index to every
  * actionable node. Records index -> { backendNodeId, ... } in axByTab so the
  * AX action methods (axClick / axSetValue / axType / ...) can act on indices.
  */
-function captureAxTree(nodes, url) {
-  if (!nodes || !nodes.length) return { tree: '(empty accessibility tree)', byIndex: new Map() };
+function captureAxTree(nodes, url, opts) {
+  opts = opts || {};
+  const limit = opts.limit == null ? AX_TREE_DEFAULT_LIMIT : opts.limit;
+  const meta = { total: 0, shown: 0, actionable: 0, indexed: 0, dropped: { noise: 0, filtered: 0, depth: 0, limit: 0 }, truncated: false };
+  if (!nodes || !nodes.length) return { tree: '(empty accessibility tree)', byIndex: new Map(), meta };
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const byIndex = new Map();
   let out = '';
+  let lines = 0;
+  let stopped = false;
+  if (opts.name) opts._text = new RegExp(String(opts.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  if (opts.role) opts._role = String(opts.role).toLowerCase().replace(/[\s_-]/g, '');
+  opts.filter = !!(opts._role || opts._text);
   // optOrdinal is assigned while walking siblings, so it is the option's position
   // among the option-role children of its AX parent (native <select> nests its
   // options under a MenuListPopup node, so parentId alone is not enough).
   const OPTION_ROLES = new Set(['option', 'menuitemradio', 'menuitemcheckbox']);
-  const walk = (node, depth, optOrdinal) => {
-    if (out.length > 60000) { out += '...\n'; return; }
+  const keep = axUsefulSets(nodes);
+  const showSet = opts.interestingOnly ? keep.actionable : keep.named;
+  const hiddenPath = [];
+  const seen = new Set();
+  const walk = (node, depth, optOrdinal, inside) => {
+    if (stopped) return;
+    // childIds is a tree in practice, but a cyclic/aliased graph would recurse
+    // forever and hang the service worker, so mark what we've entered.
+    if (seen.has(node.nodeId)) return;
+    seen.add(node.nodeId);
+    if (lines >= limit) { stopped = true; meta.dropped.limit++; return; }
+    if (opts.maxDepth != null && depth > opts.maxDepth) { meta.dropped.depth++; return; }
+    meta.total++;
+
     const role = (node.role && node.role.value) || 'node';
     const name = ((node.name && node.name.value) || '').trim();
+    const act = axNodeActionable(node);
+    if (act) meta.actionable++;
+
+    // Two independent modes:
+    //   explicit role/name filter -> print *only* matching nodes, their whole
+    //     subtree (the `inside` flag, so role:"combobox" keeps its options), and
+    //     an "…" breadcrumb of the named wrappers skipped on the way down.
+    //   no filter -> prune: actionable + ancestors (interestingOnly) or those
+    //     plus named landmarks (default).
+    const matched = !!opts.filter && axNodeMatchesFilter(node, opts);
+    const show = opts.verbose || inside || (opts.filter ? matched : showSet.has(node.nodeId));
+    if (!show) {
+      meta.dropped[opts.filter && !matched ? 'filtered' : 'noise']++;
+      if (opts.filter && keep.named.has(node.nodeId)) {
+        hiddenPath.push(axLineBrief(node));
+        if (hiddenPath.length > 4) hiddenPath.shift();
+      }
+      // Still descend: a hidden wrapper may contain something worth printing.
+      let nextOpt = 0;
+      for (const cid of (node.childIds || [])) {
+        const c = byId.get(cid);
+        if (!c) continue;
+        walk(c, depth + 1, OPTION_ROLES.has((c.role && c.role.value) || 'node') ? nextOpt++ : null, inside);
+        if (stopped) return;
+      }
+      return;
+    }
+
+    // Ancestor breadcrumbs: filter output is otherwise a list of orphans, so
+    // lead in with the chain of wrappers we skipped over.
+    if (opts.filter && hiddenPath.length) {
+      out += '  '.repeat(depth) + '  \u22EE ' + hiddenPath.join(' \u203A ') + '\n';
+      lines++;
+      hiddenPath.length = 0;
+    }
+
     const val = axNodeProperty(node, 'value');
     let line = '  '.repeat(depth) + '- ' + role + (name ? ' "' + truncate(name, 80) + '"' : '');
     if (val != null && val !== '') line += ' value="' + truncate(String(val), 60) + '"';
-    if (axNodeActionable(node)) {
+    if (act) {
+      // Index only nodes whose line is really in the output — that is the whole
+      // point of the line budget (gap #21).
       const index = ++axSeq;
       byIndex.set(index, {
         backendNodeId: node.backendDOMNodeId,
@@ -1111,17 +1381,50 @@ function captureAxTree(nodes, url) {
       if (axBoolProperty(node, 'disabled')) line += ' |disabled';
     }
     out += line + '\n';
-    let seen = 0;
+    lines++;
+
+    let nextOpt = 0;
     for (const cid of (node.childIds || [])) {
       const c = byId.get(cid);
       if (!c) continue;
-      const cRole = (c.role && c.role.value) || 'node';
-      walk(c, depth + 1, OPTION_ROLES.has(cRole) ? seen++ : null);
+      walk(c, depth + 1, OPTION_ROLES.has((c.role && c.role.value) || 'node') ? nextOpt++ : null,
+        inside || (opts.filter ? matched : false));
+      if (stopped) return;
     }
   };
   const root = nodes.find((n) => n.rootId === n.nodeId) || nodes[0];
-  walk(root, 0);
-  return { tree: out, byIndex };
+  walk(root, 0, null, false);
+  meta.shown = lines;
+  meta.indexed = byIndex.size;
+  meta.limit = limit;
+  meta.truncated = stopped;
+  if (stopped) {
+    out += '[tree cut at the ' + limit + '-line limit — nothing past the cut was indexed; ' +
+      're-run axTree with role/name/interestingOnly or a larger limit to reach the rest]\n';
+  }
+  const hiddenTotal = meta.dropped.noise + meta.dropped.filtered + meta.dropped.depth;
+  if (hiddenTotal > 0) {
+    out += '[' + hiddenTotal + ' line(s) hidden (' +
+      ['noise', 'filtered', 'depth'].map((k) => meta.dropped[k] ? meta.dropped[k] + ' ' + k : null).filter(Boolean).join(', ') + ')' +
+      (opts.filter || opts.interestingOnly ? ' \u2014 verbose:true shows them' : '') + ']\n';
+  }
+  return { tree: out, byIndex, meta };
+}
+
+/** Normalise the axTree filter/limit params once, so the tree code stays dumb. */
+function axTreeOpts(p) {
+  const o = {};
+  if (p.role != null && String(p.role).trim() !== '') o.role = String(p.role).trim();
+  if (p.name != null && String(p.name).trim() !== '') o.name = String(p.name).trim();
+  if (p.interestingOnly) o.interestingOnly = true;
+  if (p.verbose) o.verbose = true;
+  if (p.maxDepth != null && Number(p.maxDepth) >= 0) o.maxDepth = Math.floor(Number(p.maxDepth));
+  if (p.limit != null) {
+    const n = Math.floor(Number(p.limit));
+    if (!(n >= 1)) throw new Error('axTree limit must be a positive integer (or omit it for the default of ' + AX_TREE_DEFAULT_LIMIT + ' lines)');
+    o.limit = Math.min(n, AX_TREE_MAX_LIMIT);
+  }
+  return o;
 }
 
 async function axTreeCmd(p) {
@@ -1129,9 +1432,20 @@ async function axTreeCmd(p) {
   await ensureAttached(tabId);
   const url = await currentTabUrl(tabId);
   const res = await cdp(tabId, 'Accessibility.getFullAXTree', {});
-  const { tree, byIndex } = captureAxTree(res && res.nodes, url);
+  const o = axTreeOpts(p);
+  const { tree, byIndex, meta } = captureAxTree(res && res.nodes, url, o);
+  // Indexed nodes must stay actionable: a filtered tree is a *view* of the page,
+  // and it would be worse than useless if an index from it pointed somewhere the
+  // full tree never had. So the whole mapping is kept, but only the printed
+  // subset is advertised.
   axByTab.set(tabId, { url, byIndex, at: Date.now() });
-  return { tree, indexed: byIndex.size };
+  meta.filter = {
+    ...(o.role ? { role: o.role } : {}),
+    ...(o.name ? { name: o.name } : {}),
+  };
+  meta.interestingOnly = !!o.interestingOnly;
+  if (o.maxDepth != null) meta.maxDepth = o.maxDepth;
+  return { tree, indexed: byIndex.size, meta };
 }
 
 async function currentTabUrl(tabId) {
@@ -1200,8 +1514,18 @@ const AX_FOCUS_HELPER = `function(argument){
   if (argument && argument.requireEditable && !editable) throw new Error("Element is not editable");
   if (this instanceof HTMLElement) { try { this.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {} }
   if (typeof this.focus === "function") this.focus();
+  // Verification cannot use document.activeElement === this: for anything inside
+  // a shadow root, activeElement is retargeted to the HOST, so that comparison is
+  // always false and a focus that actually worked reads as a failure (axFocus
+  // would then throw "Could not focus accessibility element" on every shadow
+  // control). Ask the element's own root, which reports the focused node inside
+  // it. getRootNode() returns a closed root too (we hold one of its elements), so
+  // this works for closed roots as well.
+  var root = this.getRootNode ? this.getRootNode() : document;
+  if (root && root.activeElement === this) return true;
+  if (document.activeElement === this) return true;
   var ae = document.activeElement;
-  return ae === this || (ae && ae.isContentEditable);
+  return !!(ae && ae.isContentEditable);
 }`;
 
 // ---- AX actions ------------------------------------------------------------
@@ -1640,6 +1964,7 @@ async function axAutoFillCmd(p) {
   // safe. Injecting the real helper verbatim means autofill rules can never
   // drift from axSetValue's.
   const expr = '(function(){\n' +
+    DEEP_QUERY_BODY + '\n' +
     'var SET_VALUE = ' + setSrc + ';\n' +
     'var FIELDS = ' + JSON.stringify(fields) + ';\n' +
     AX_AUTOFILL_BODY +
@@ -1673,40 +1998,41 @@ const AX_AUTOFILL_BODY = `
   function resolve(f) {
     if (f.selector) {
       var bySel = null;
-      try { bySel = document.querySelector(f.selector); } catch (e) { return { err: "invalid selector: " + e.message }; }
+      try { bySel = __q(f.selector); } catch (e) { return { err: "invalid selector: " + e.message }; }
       if (!bySel) return { err: "selector not found: " + f.selector };
-      return { el: bySel };
+      return { el: bySel, shadow: __shadowPath(bySel) || undefined };
     }
     var want = f.label != null ? f.label : (f.name != null ? f.name : null);
     if (want == null) return { err: "field needs selector, label or name" };
     var found = [];
     var seen = [];
     function add(el) { if (el && seen.indexOf(el) === -1) { seen.push(el); found.push(el); } }
-    // <label for=x> and labels wrapping a control
-    var labels = document.querySelectorAll("label");
+    // <label for=x> and labels wrapping a control. "for" and id references are
+    // scoped to the shadow root the referrer lives in, hence __id(el, ...).
+    var labels = __qa("label");
     for (var i = 0; i < labels.length; i++) {
       var lab = labels[i];
       if (eq(lab.textContent, want)) {
-        if (lab.htmlFor) add(document.getElementById(lab.htmlFor));
+        if (lab.htmlFor) add(__id(lab.htmlFor, lab.getRootNode()));
         var inner = lab.querySelector("input,select,textarea,button");
         if (inner) add(inner);
       }
     }
     // aria-label / aria-labelledby
-    var aria = document.querySelectorAll("[aria-label],[aria-labelledby]");
+    var aria = __qa("[aria-label],[aria-labelledby]");
     for (var j = 0; j < aria.length; j++) {
       var a = aria[j];
       var label = a.getAttribute("aria-label") || "";
       if (!label && a.getAttribute("aria-labelledby")) {
-        var ref = document.getElementById(a.getAttribute("aria-labelledby"));
+        var ref = __id(a.getAttribute("aria-labelledby"), a.getRootNode());
         label = ref ? ref.textContent : "";
       }
       if (eq(label, want)) add(a);
     }
     // name= and placeholder=
-    var named = document.querySelectorAll("[name]");
+    var named = __qa("[name]");
     for (var k = 0; k < named.length; k++) if (eq(named[k].getAttribute("name"), want)) add(named[k]);
-    var ph = document.querySelectorAll("[placeholder]");
+    var ph = __qa("[placeholder]");
     for (var m = 0; m < ph.length; m++) if (eq(ph[m].getAttribute("placeholder"), want)) add(ph[m]);
     if (found.length === 0) return { err: "no control found for this label" };
     if (found.length > 1) {
@@ -1714,7 +2040,7 @@ const AX_AUTOFILL_BODY = `
       for (var n = 0; n < found.length; n++) descs.push(desc(found[n]));
       return { err: "label matches " + found.length + " controls (" + descs.join(", ") + "); use selector" };
     }
-    return { el: found[0] };
+    return { el: found[0], shadow: __shadowPath(found[0]) || undefined };
   }
   function apply(el, value) {
     var ok = true, err = null;
@@ -1757,7 +2083,7 @@ const AX_AUTOFILL_BODY = `
     var applied = apply(el, f.value);
     if (!applied.ok) { results.push({ field: wantTxt, ok: false, error: applied.err, tag: desc(el) }); continue; }
     var rb = readback(el);
-    results.push({ field: wantTxt, ok: true, value: f.value, tag: desc(el), readback: rb });
+    results.push({ field: wantTxt, ok: true, value: f.value, tag: desc(el), readback: rb, shadow: r.shadow || undefined });
   }
   return { fields: results, skipped: skipped };
 `;
@@ -1789,15 +2115,45 @@ const chooserUrl = new Map();
 /** tabId -> Array<{ backendNodeId, mode, frameId, at, url }> */
 const choosersByTab = new Map();
 
-/** Resolve a CSS selector in the main frame to a backendNodeId. */
+/**
+ * Resolve a CSS selector to a backendNodeId — **shadow-piercing**.
+ * DOM.querySelector on the light-DOM root cannot see inside a web component,
+ * which would reintroduce the exact "axUploadFiles by index works, by selector
+ * silently misses" asymmetry #11 set out to remove. So we run the shared deep
+ * query, get the element as a RemoteObject (objectId), and convert that back to
+ * a backendNodeId.
+ *
+ * Use DOM.describeNode({ objectId }) directly. The tempting DOM.requestNode →
+ * DOM.describeNode({ nodeId }) round trip is a trap: requestNode hands back
+ * nodeId **0** unless the frontend DOM node index has already been built (i.e.
+ * something called DOM.getDocument first), and `describeNode({ nodeId: 0 })`
+ * then dies with "Could not find node with given id". The pre-#11 code got away
+ * with it because DOM.getDocument was part of its flow; the deep-query rewrite
+ * removed that priming call and every selector-based upload broke (live:
+ * `axUploadFiles: Could not map "#fileAcc" to a DOM node`). describeNode({objectId})
+ * returns a real backendNodeId with no priming at all, and it is correct for
+ * nodes inside open shadow roots too — verified against light-DOM, open-shadow
+ * and nested-shadow fixtures (see scripts/e2e-ax/probe-backendnode.js).
+ */
 async function selectorBackendNode(tabId, selector) {
-  const doc = await cdp(tabId, 'DOM.getDocument', { depth: -1 });
-  if (!doc || !doc.root) throw new Error('Could not read the document');
-  const q = await cdp(tabId, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector });
-  if (!q || !q.nodeId) throw new Error('No element matches selector "' + selector + '"');
-  const d = await cdp(tabId, 'DOM.describeNode', { nodeId: q.nodeId });
-  if (!d || !d.node) throw new Error('Could not describe "' + selector + '"');
-  return d.node.backendNodeId;
+  const expression = '(function(sel){' + DEEP_QUERY_BODY + ' return __q(sel); })(' + jstr(selector) + ')';
+  const ev = await cdp(tabId, 'Runtime.evaluate', { expression, returnByValue: false });
+  if (ev && ev.exceptionDetails) {
+    const d = ev.exceptionDetails;
+    throw new Error('invalid selector "' + selector + '": ' + ((d.exception && d.exception.description) || d.text || 'error'));
+  }
+  const objectId = ev && ev.result && ev.result.objectId;
+  if (!objectId) throw new Error('No element matches selector "' + selector + '" (searched open shadow roots too)');
+  try {
+    const d = await cdp(tabId, 'DOM.describeNode', { objectId });
+    if (!d || !d.node) throw new Error('Could not describe "' + selector + '"');
+    if (!d.node.backendNodeId) {
+      throw new Error('Could not map "' + selector + '" to a DOM node (CDP returned no backendNodeId for the match)');
+    }
+    return d.node.backendNodeId;
+  } finally {
+    try { await cdp(tabId, 'Runtime.releaseObject', { objectId }); } catch { /* ignore */ }
+  }
 }
 
 async function fileChooserState(tabId) {
@@ -2057,21 +2413,15 @@ const AX_RECT_HELPER = `function(){
 }`;
 
 async function selectorPageRect(tabId, selector) {
-  const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: '(function(){ var el = document.querySelector(' + jstr(selector) + '); ' +
-      'if (!el) throw new Error("Element not found: " + ' + jstr(selector) + '); ' +
-      'el.scrollIntoView({ block: "center", inline: "center" }); var r = el.getBoundingClientRect(); ' +
-      'if (r.width < 1 || r.height < 1) throw new Error("Element has no visible box"); ' +
-      'return { x: r.left, y: r.top, width: r.width, height: r.height, ' +
-      'scrollX: window.scrollX || 0, scrollY: window.scrollY || 0, ' +
-      'viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 }; })()',
-    returnByValue: true,
-  });
-  if (res && res.exceptionDetails) {
-    const d = res.exceptionDetails;
-    throw new Error((d.exception && d.exception.description) || d.text || 'Could not measure element');
-  }
-  return res && res.result ? res.result.value : null;
+  // pageEvalEl (not pageEval): the body reads `el`, which only the *El* variant
+  // binds — deep-querying the selector and throwing the standard
+  // "Element not found" when nothing matches, shadow roots included.
+  return pageEvalEl(tabId, selector,
+    'el.scrollIntoView({ block: "center", inline: "center" }); var r = el.getBoundingClientRect(); ' +
+    'if (r.width < 1 || r.height < 1) throw new Error("Element has no visible box"); ' +
+    'return { x: r.left, y: r.top, width: r.width, height: r.height, ' +
+    'scrollX: window.scrollX || 0, scrollY: window.scrollY || 0, ' +
+    'viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 };');
 }
 
 function b64ToBytes(b64) {
@@ -2188,28 +2538,31 @@ async function axScreenshotCmd(p) {
 async function visibleElementsCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
-  const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: '(function(){ var sels = \'a,button,input,select,textarea,[role="button"],[role="link"],[onclick],[tabindex]\'; var out = []; document.querySelectorAll(sels).forEach(function(el){ var r = el.getBoundingClientRect(); if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.right < 0) return; var s = getComputedStyle(el); if (s.visibility === "hidden" || s.display === "none") return; out.push({ tag: el.tagName.toLowerCase(), text: ((el.innerText || el.value || el.getAttribute("aria-label") || "") + "").trim().slice(0, 80), role: el.getAttribute("role") || "", href: el.href || "", x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), width: Math.round(r.width), height: Math.round(r.height) }); }); return out.slice(0, 400); })()',
-    returnByValue: true,
-  });
-  return { elements: (res && res.result && res.result.value) || [] };
+  const els = await pageEval(tabId,
+    'var sels = \'a,button,input,select,textarea,[role="button"],[role="link"],[onclick],[tabindex]\';' +
+    ' var out = []; __qa(sels).forEach(function(el){' +
+    '   var r = el.getBoundingClientRect(); if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.right < 0) return;' +
+    '   var s = getComputedStyle(el); if (s.visibility === "hidden" || s.display === "none") return;' +
+    '   out.push({ tag: el.tagName.toLowerCase(), text: ((el.innerText || el.value || el.getAttribute("aria-label") || "") + "").trim().slice(0, 80),' +
+    '     role: el.getAttribute("role") || "", href: el.href || "", x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),' +
+    '     width: Math.round(r.width), height: Math.round(r.height), shadow: __shadowPath(el) || undefined });' +
+    ' }); return out.slice(0, 400);');
+  return { elements: els || [] };
 }
 
 async function linksCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
-  const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: 'Array.from(document.querySelectorAll("a[href]")).map(function(a){ return { href: a.href, text: (a.innerText || "").trim().slice(0, 120) }; }).slice(0, 500)',
-    returnByValue: true,
-  });
-  return { links: (res && res.result && res.result.value) || [] };
+  const links = await pageEval(tabId,
+    'return __qa("a[href]").map(function(a){ return { href: a.href, text: (a.innerText || "").trim().slice(0, 120) }; }).slice(0, 500)');
+  return { links: links || [] };
 }
 
 async function textCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
-  const res = await cdp(tabId, 'Runtime.evaluate', { expression: 'document.body ? document.body.innerText : ""', returnByValue: true });
-  return { text: (res && res.result && res.result.value) || '' };
+  const t = await pageEval(tabId, 'return __inner();');
+  return { text: t || '' };
 }
 
 // ---- #9d: reading mode (page -> markdown) ----------------------------------
@@ -2338,12 +2691,32 @@ const READ_PAGE_HELPER = `function(opts){
       walk(n, depth + 1);
     }
   }
-  var root = (opts.selector && document.querySelector(opts.selector)) ||
-    document.querySelector("article") || document.querySelector("main") ||
-    document.querySelector("[role=main]") || document.body;
-  if (!root) return { title: document.title, url: location.href, markdown: "", chars: 0, blocks: 0, truncated: false };
+  // cloneNode() does NOT copy shadow roots, so a plain clone silently throws
+  // away every web component's content — which is most of the text on pages
+  // built from design systems. Deep-clone instead: light DOM first (slotted
+  // nodes are still children of the host), then the shadow root's own template
+  // content. In the clone a <slot> has no assigned nodes (assignment is not
+  // part of the tree), so slotted text is never emitted twice.
+  function deepClone(n, depth) {
+    if (n.nodeType === 3 || n.nodeType === 8) return n.cloneNode(true);
+    if (n.nodeType !== 1 || depth > 80) return n.cloneNode(true);
+    var c;
+    try { c = n.cloneNode(false); } catch (e) { return n.cloneNode(true); }
+    var i;
+    for (i = 0; i < n.childNodes.length; i++) c.appendChild(deepClone(n.childNodes[i], depth + 1));
+    if (n.shadowRoot) {
+      shadowSeen++;
+      for (i = 0; i < n.shadowRoot.childNodes.length; i++) c.appendChild(deepClone(n.shadowRoot.childNodes[i], depth + 1));
+    }
+    return c;
+  }
+  var shadowSeen = 0;
+  var root = (opts.selector && __q(opts.selector)) ||
+    __q("article") || __q("main") ||
+    __q("[role=main]") || document.body;
+  if (!root) return { title: document.title, url: location.href, markdown: "", chars: 0, blocks: 0, truncated: false, shadowRoots: 0 };
   var clone;
-  try { clone = root.cloneNode(true); } catch (e) { clone = root; }
+  try { clone = deepClone(root, 0); } catch (e) { try { clone = root.cloneNode(true); } catch (e2) { clone = root; } }
   ["script","style","noscript","template","svg","canvas","iframe","nav","aside","footer","form","button","[aria-hidden=true]","[hidden]"].forEach(function(sel){
     var doomed;
     try { doomed = clone.querySelectorAll(sel); } catch (e) { return; }
@@ -2360,6 +2733,9 @@ const READ_PAGE_HELPER = `function(opts){
     chars: md.length,
     blocks: out.length,
     truncated: truncated,
+    // How many components we had to inline to get this text — a reader who
+    // expected the page's markup to look different now knows why.
+    shadowRoots: shadowSeen,
   };
 }`;
 
@@ -2367,8 +2743,10 @@ async function readPageCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   const opts = { selector: p.selector || null, maxChars: Number(p.maxChars) || 20000 };
+  // READ_PAGE_HELPER calls __q() from DEEP_QUERY_BODY, so the helper is
+  // evaluated inside a scope that has the deep-query primitives defined.
   const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: '(' + READ_PAGE_HELPER + ')(' + jstr(opts) + ')',
+    expression: '(function(){' + DEEP_QUERY_BODY + ' return (' + READ_PAGE_HELPER + ')(' + jstr(opts) + '); })()',
     returnByValue: true,
   });
   if (res && res.exceptionDetails) {
@@ -2379,35 +2757,51 @@ async function readPageCmd(p) {
   return {
     title: v.title || '', url: v.url || '', markdown: v.markdown || '',
     chars: v.chars || 0, blocks: v.blocks || 0, truncated: !!v.truncated,
+    shadowRoots: v.shadowRoots || 0,
   };
 }
 
 async function htmlCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
-  const expr = p.selector
-    ? '(function(){ var el = document.querySelector(' + jstr(p.selector) + '); return el ? el.outerHTML : ""; })()'
-    : 'document.documentElement.outerHTML';
-  const res = await cdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true });
-  return { html: (res && res.result && res.result.value) || '' };
+  if (!p.selector) {
+    const res = await cdp(tabId, 'Runtime.evaluate', { expression: 'document.documentElement.outerHTML', returnByValue: true });
+    return { html: (res && res.result && res.result.value) || '' };
+  }
+  // Deep query, and say which component the fragment came from — the caller
+  // otherwise cannot tell "the page has no such element" from "it is inside a
+  // web component", which is exactly the confusion #11 was about.
+  const v = await pageEval(tabId, 'var el = __q(a0); return el ? { html: el.outerHTML, shadow: __shadowPath(el) } : null;', [p.selector]);
+  if (!v) throw new Error('Element not found: ' + p.selector);
+  return { html: v.html || '', shadow: v.shadow || undefined };
 }
 
 async function pageStructureCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
-  const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: '(function(){ return { title: document.title, url: location.href, readyState: document.readyState, headings: Array.from(document.querySelectorAll("h1,h2,h3")).slice(0,40).map(function(h){ return { t: h.tagName, text: h.innerText.trim().slice(0,120) }; }), linkCount: document.querySelectorAll("a[href]").length, formCount: document.querySelectorAll("form").length, captcha: !!document.querySelector("[class*=captcha i],[id*=captcha i],[name*=g-recaptcha],iframe[src*=recaptcha]") }; })()',
-    returnByValue: true,
-  });
-  return (res && res.result && res.result.value) || {};
+  const res = await pageEval(tabId,
+    'return { title: document.title, url: location.href, readyState: document.readyState, ' +
+    'headings: __qa("h1,h2,h3").slice(0,40).map(function(h){ return { t: h.tagName, text: (h.innerText || h.textContent || "").trim().slice(0,120) }; }), ' +
+    'linkCount: __qa("a[href]").length, formCount: __qa("form").length, ' +
+    // Open shadow roots are reported as components: they hide content from a
+    // DOM scraper, and knowing one is there is the difference between "the page
+    // has no such text" and "go look inside the widget". __qa, not
+    // document.querySelectorAll — a component rendered inside another
+    // component's root is invisible to the light DOM and is exactly the case a
+    // caller needs to be told about.
+    'shadowRoots: __roots().length - 1, ' +
+    'customElements: (function(){ var out = [], all = __qa("*"); ' +
+    'for (var i = 0; i < all.length && out.length < 12; i++) { var t = String(all[i].tagName).toLowerCase(); ' +
+    'if (t.indexOf("-") > 0 && all[i].shadowRoot && out.indexOf(t) === -1) out.push(t); } return out; })(), ' +
+    'captcha: !!__q("iframe[src*=recaptcha],[id*=captcha i],[class*=captcha i],[name*=g-recaptcha]") };');
+  return res || {};
 }
 
 async function evalPoint(tabId, selector) {
-  const res = await cdp(tabId, 'Runtime.evaluate', {
-    expression: '(function(){ var el = document.querySelector(' + jstr(selector) + '); if (!el) return null; el.scrollIntoView({ block: "center" }); var r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) }; })()',
-    returnByValue: true,
-  });
-  const p = res && res.result ? res.result.value : null;
+  const p = await pageEvalEl(tabId, selector,
+    'el.scrollIntoView({ block: "center" }); var r = el.getBoundingClientRect(); ' +
+    'return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) };',
+    true);
   if (!p) throw new Error('Element not found: ' + selector);
   return p;
 }
@@ -2459,7 +2853,8 @@ async function fillCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   if (p.selector) {
-    await cdp(tabId, 'Runtime.evaluate', { expression: focusExpr(p.selector), returnByValue: true });
+    await pageEvalEl(tabId, p.selector,
+      'el.scrollIntoView({ block: "center" }); if (el.focus) el.focus(); return true;');
   }
   if (p.clear !== false) {
     // Select existing content (Ctrl/Cmd+A) so the inserted text replaces it.
@@ -2473,7 +2868,8 @@ async function typeCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   if (p.selector) {
-    await cdp(tabId, 'Runtime.evaluate', { expression: focusExpr(p.selector), returnByValue: true });
+    await pageEvalEl(tabId, p.selector,
+      'el.scrollIntoView({ block: "center" }); if (el.focus) el.focus(); return true;');
   }
   await insertText(tabId, p.text == null ? '' : p.text);
   return { typed: true, text: p.text };
@@ -2501,11 +2897,22 @@ async function hoverCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   let x, y;
-  if (typeof p.x === 'number' && typeof p.y === 'number') { x = p.x; y = p.y; }
+  let label;
+  if (p.elementIndex != null) {
+    // Hover is the one pointer action that is routinely a *precondition* rather
+    // than the goal (menus, tooltips, hover-only toolbars), so it needs to reach
+    // an AX node like every other AX action does.
+    const t = await axTarget(tabId, p.elementIndex);
+    const rect = await callFunctionOn(tabId, t, AX_RECT_HELPER, null);
+    if (!rect) throw new Error('Could not measure AX element ' + p.elementIndex + ' for a hover');
+    x = rect.x + rect.width / 2;
+    y = rect.y + rect.height / 2;
+    label = 'AX element #' + p.elementIndex + ' (' + (t.role || 'node') + (t.name ? ' "' + truncate(t.name, 40) + '"' : '') + ')';
+  } else if (typeof p.x === 'number' && typeof p.y === 'number') { x = p.x; y = p.y; }
   else if (p.selector) { const pt = await evalPoint(tabId, p.selector); x = pt.x; y = pt.y; }
-  else { x = 0; y = 0; }
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', pointerType: 'mouse' });
-  return { hovered: true, x, y };
+  else { throw new Error('hover needs elementIndex (from axTree), selector, or x,y'); }
+  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(x), y: Math.round(y), button: 'none', pointerType: 'mouse' });
+  return { hovered: true, x: Math.round(x), y: Math.round(y), element: label || undefined, elementIndex: p.elementIndex == null ? undefined : p.elementIndex };
 }
 
 async function scrollCmd(p) {
@@ -2528,7 +2935,8 @@ async function scrollToCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   await ensureAttached(tabId);
   if (!p.selector) throw new Error('scrollTo requires selector');
-  await cdp(tabId, 'Runtime.evaluate', { expression: '(function(){ var el = document.querySelector(' + jstr(p.selector) + '); if (el) el.scrollIntoView({ block: "center" }); return !!el; })()', returnByValue: true });
+  const found = await pageEval(tabId, 'var el = __q(a0); if (el) el.scrollIntoView({ block: "center" }); return !!el;', [p.selector]);
+  if (!found) throw new Error('Element not found: ' + p.selector);
   return { scrolledTo: p.selector };
 }
 
@@ -2540,30 +2948,183 @@ function pushNetwork(entry) {
   if (arr.length > 500) arr.splice(0, arr.length - 500);
 }
 
-function getNetwork(tabId, limit) {
+/** Find a recorded request by CDP requestId (newest match wins). */
+function findNetwork(tabId, reqId) {
   const arr = networkByTab.get(tabId) || [];
-  return arr.slice(-limit).map((e) => ({ url: e.url, method: e.method, status: e.status, type: e.type, finished: e.finished }));
+  for (let i = arr.length - 1; i >= 0; i--) if (arr[i].reqId === reqId) return arr[i];
+  return null;
 }
 
-function pushConsole(tabId, entry) {
-  let arr = consoleByTab.get(tabId);
-  if (!arr) { arr = []; consoleByTab.set(tabId, arr); }
-  arr.push(entry);
-  if (arr.length > 500) arr.splice(0, arr.length - 500);
-}
-
-function formatArg(a) {
-  if (a && a.value !== undefined) {
-    if (typeof a.value === 'object') return jstr(a.value);
-    return String(a.value);
+/**
+ * Filter the per-tab request ring buffer. `filter`/`urlIncludes` is a
+ * case-insensitive URL substring; `status` keeps only that status code;
+ * `xhr` restricts to fetch/XHR/document-ish resource types.
+ */
+function filterNetwork(arr, p) {
+  let out = arr;
+  const sub = p.filter != null ? p.filter : p.urlIncludes;
+  if (sub != null && String(sub) !== '') {
+    const needle = String(sub).toLowerCase();
+    out = out.filter((e) => String(e.url || '').toLowerCase().includes(needle));
   }
-  return (a && (a.description || a.unserializableValue)) || (a && a.type) || '';
+  if (p.status != null && Number(p.status) > 0) out = out.filter((e) => e.status === Number(p.status));
+  if (p.method) out = out.filter((e) => String(e.method || '').toUpperCase() === String(p.method).toUpperCase());
+  if (p.xhr) out = out.filter((e) => XHR_TYPES.has(e.type || ''));
+  return out;
+}
+const XHR_TYPES = new Set(['XHR', 'Fetch', 'Script', 'Document', 'WebSocket', 'Other']);
+
+/**
+ * Build a HAR 1.2 log from the recorded requests. Not a real HAR: we never see
+ * request/response bodies here (that is getResponseBody, one at a time) and
+ * timings are coarse, so both are flagged rather than invented. It is still the
+ * shape every HAR viewer expects, which is what makes "dump the network log"
+ * useful without a 40k-char JSON dump.
+ */
+function buildHar(tabId, arr) {
+  const entries = arr.filter((e) => e.status != null || e.failed).map((e) => {
+    const started = new Date(e.startAt || e.at || Date.now()).toISOString();
+    const ms = (e.endTs != null && e.startTs != null) ? Math.max(0, Math.round((e.endTs - e.startTs) * 1000)) : 0;
+    return {
+      startedDateTime: started,
+      time: ms,
+      request: {
+        method: e.method || 'GET', url: e.url, httpVersion: 'HTTP/1.1',
+        cookies: [], headers: e.requestHeaders || [],
+        queryString: [], headersSize: -1, bodySize: -1,
+      },
+      response: {
+        status: e.status || 0, statusText: e.statusText || '', httpVersion: 'HTTP/1.1',
+        cookies: [], headers: e.responseHeaders || [],
+        content: { size: e.encodedDataLength == null ? -1 : e.encodedDataLength, mimeType: e.mimeType || 'application/octet-stream' },
+        redirectURL: '', headersSize: -1, bodySize: -1,
+      },
+      cache: {},
+      timings: { blocked: -1, dns: -1, connect: -1, ssl: -1, send: 0, wait: ms, receive: -1 },
+      _yuki: { requestId: e.reqId, type: e.type || undefined, fromCache: e.fromCache || undefined, failed: e.failed || undefined, errorText: e.errorText || undefined },
+    };
+  });
+  return {
+    log: {
+      version: '1.2',
+      creator: { name: 'Yuki Browser Control', version: CONFIG.version },
+      pages: [{ title: '', startedDateTime: entries.length ? entries[0].startedDateTime : new Date().toISOString(), id: 'tab' + tabId }],
+      entries,
+      // Bodies and precise timings are not observable from the event log alone;
+      // say so instead of leaving a viewer to guess.
+      comment: 'Captured from CDP network events. Bodies are omitted (use network{bodyOf}); timings beyond `wait` are unavailable.',
+    },
+  };
 }
 
+/**
+ * `network` — list captured requests, fetch one response body, or dump a HAR.
+ *   {filter, status, method, xhr, limit}   list (newest last, numbered)
+ *   {bodyOf:"<requestId>"|N, maxChars}     one recorded response body
+ *   {har:true, ...filters}                 HAR 1.2 log
+ */
 async function networkCmd(p) {
   const tabId = await resolveTabId(p.tabId);
   if (p.clear) networkByTab.delete(tabId);
-  return { requests: getNetwork(tabId, p.limit || 50) };
+  // getResponseBody needs the Network domain live on this tab.
+  await ensureAttached(tabId);
+  const all = networkByTab.get(tabId) || [];
+  if (!all.length) {
+    return {
+      requests: [],
+      note: 'No requests recorded for this tab yet. Traffic is only captured while the debugger is attached, so navigate (or reload) after attaching, then use waitFor{condition:"networkIdle"} before listing.',
+    };
+  }
+  const sel = filterNetwork(all, p);
+
+  if (p.har) {
+    const har = buildHar(tabId, sel);
+    return { har, entries: har.log.entries.length, scanned: all.length };
+  }
+
+  if (p.bodyOf != null || p.bodyFor != null) {
+    const want = p.bodyOf != null ? p.bodyOf : p.bodyFor;
+    let rec = null;
+    if (typeof want === 'number' && Number.isFinite(want)) {
+      // Numbered convenience: 1-based over the *filtered* list, negative
+      // counting from the end (-1 = most recent). The resolved URL is echoed so
+      // a list that shifted underneath the caller is visible, not silent.
+      const n = want < 0 ? sel.length + want : want - 1;
+      if (n < 0 || n >= sel.length) {
+        throw new Error('No request #' + want + ' in the ' + sel.length + ' matching request(s) (1-based, or negative from the end). ' +
+          'Re-run network with the same filter to refresh the numbering, or pass bodyOf with a requestId.');
+      }
+      rec = sel[n];
+    } else {
+      rec = findNetwork(tabId, String(want));
+      if (!rec) {
+        throw new Error('No recorded request with id "' + want + '". Run network{filter:...} to list the ' + all.length +
+          ' captured request(s) and their ids, then pass one as bodyOf.');
+      }
+    }
+    const maxChars = Math.min(Math.max(Number(p.maxChars) || 20000, 200), 60000);
+    let res;
+    try {
+      res = await cdp(tabId, 'Network.getResponseBody', { requestId: rec.reqId });
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      throw new Error('Could not read the response body for ' + truncate(rec.url, 120) + ' (' + (rec.status || '?') + '): ' + msg +
+        '. Chrome keeps bodies in a bounded cache and drops streamed/blob responses, so re-navigate and read the body immediately ' +
+        '(waitFor{condition:"networkIdle"} then network{filter, bodyOf}), or call the endpoint again with eval:{script:"fetch(...)"} which works with the page\u2019s own session.');
+    }
+    let body = res && res.body != null ? String(res.body) : '';
+    const base64 = !!(res && res.base64Encoded);
+    let binaryNote = null;
+    if (base64) {
+      // Decoding binary into a text result would be useless; report what it is.
+      const raw = atob(body.slice(0, Math.min(body.length, 120000)));
+      binaryNote = 'base64 ' + raw.length + '-byte ' + (rec.mimeType || 'binary') + ' body (not decoded into text)';
+      body = '';
+    }
+    const total = body.length;
+    const truncated = total > maxChars;
+    if (truncated) body = body.slice(0, maxChars);
+    return {
+      body,
+      requestId: rec.reqId,
+      url: rec.url,
+      status: rec.status,
+      mimeType: rec.mimeType || null,
+      bytes: rec.encodedDataLength == null ? null : rec.encodedDataLength,
+      encoding: base64 ? 'base64' : 'utf8',
+      binaryNote: binaryNote || undefined,
+      truncated: truncated || undefined,
+      totalChars: total,
+      maxChars,
+      resolvedFrom: typeof want === 'number' ? ('#' + want + ' of ' + sel.length + ' matching request(s)') : undefined,
+    };
+  }
+
+  const limit = Math.min(Math.max(Number(p.limit) || 50, 1), 500);
+  const shown = sel.slice(-limit);
+  // `n` is the handle for network{bodyFor}; numbering restarts per call, which
+  // is why the id is printed alongside it and echoed on every body fetch.
+  const requests = shown.map((e, i) => ({
+    n: sel.length - shown.length + i + 1,
+    id: e.reqId,
+    url: e.url,
+    method: e.method,
+    status: e.status == null ? (e.failed ? 'failed' : undefined) : e.status,
+    type: e.type,
+    mimeType: e.mimeType || undefined,
+    size: e.encodedDataLength == null ? undefined : e.encodedDataLength,
+    ms: (e.endTs != null && e.startTs != null) ? Math.max(0, Math.round((e.endTs - e.startTs) * 1000)) : undefined,
+    fromCache: e.fromCache || undefined,
+    errorText: e.errorText || undefined,
+    bodyAvailable: e.status != null && !e.failed,
+  }));
+  return {
+    requests,
+    matched: sel.length,
+    scanned: all.length,
+    ...(sel.length !== all.length ? { filter: { filter: p.filter != null ? p.filter : p.urlIncludes, status: p.status, method: p.method, xhr: p.xhr } } : {}),
+    note: requests.length ? 'Pass bodyOf:"<id>" (or bodyFor:<n>) to network to read a response body.' : undefined,
+  };
 }
 
 async function consoleCmd(p) {
@@ -2654,13 +3215,54 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (tabId == null) return;
   try {
     if (method === 'Network.requestWillBeSent' && params.request) {
-      pushNetwork({ tabId, reqId: params.requestId, url: params.request.url, method: params.request.method, type: params.type, status: undefined, finished: false });
+      pushNetwork({
+        tabId, reqId: params.requestId,
+        url: params.request.url, method: params.request.method, type: params.type,
+        status: undefined, finished: false,
+        requestHeaders: params.request.headers ? Object.entries(params.request.headers).map(([name, value]) => ({ name, value: String(value) })) : [],
+        startTs: params.timestamp, startAt: Date.now(),
+      });
     } else if (method === 'Network.responseReceived') {
       const arr = networkByTab.get(tabId);
-      if (arr) { for (let i = arr.length - 1; i >= 0; i--) { if (arr[i].reqId === params.requestId) { arr[i].status = params.response && params.response.status; break; } } }
+      if (arr) {
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i].reqId === params.requestId) {
+            const r = params.response || {};
+            arr[i].status = r.status;
+            arr[i].statusText = r.statusText;
+            arr[i].mimeType = r.mimeType;
+            arr[i].fromCache = !!r.fromDiskCache || !!r.fromServiceWorker || false;
+            arr[i].responseHeaders = r.headers ? Object.entries(r.headers).map(([name, value]) => ({ name, value: String(value) })) : [];
+            if (params.timestamp != null) arr[i].responseTs = params.timestamp;
+            break;
+          }
+        }
+      }
     } else if (method === 'Network.loadingFinished') {
       const arr = networkByTab.get(tabId);
-      if (arr) { for (let i = arr.length - 1; i >= 0; i--) { if (arr[i].reqId === params.requestId) { arr[i].finished = true; break; } } }
+      if (arr) {
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i].reqId === params.requestId) {
+            arr[i].finished = true;
+            arr[i].endTs = params.timestamp;
+            if (params.encodedDataLength != null) arr[i].encodedDataLength = params.encodedDataLength;
+            break;
+          }
+        }
+      }
+    } else if (method === 'Network.loadingFailed') {
+      const arr = networkByTab.get(tabId);
+      if (arr) {
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i].reqId === params.requestId) {
+            arr[i].finished = true;
+            arr[i].failed = true;
+            arr[i].endTs = params.timestamp;
+            arr[i].errorText = params.errorText;
+            break;
+          }
+        }
+      }
     } else if (method === 'Runtime.consoleAPICalled') {
       pushConsole(tabId, { level: params.type || 'log', text: (params.args || []).map(formatArg).join(' ').slice(0, 2000) });
     } else if (method === 'Runtime.exceptionThrown') {

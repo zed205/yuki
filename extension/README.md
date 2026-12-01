@@ -60,8 +60,9 @@ which connected browser when several are running). A few actions:
 | `type` / `key` | type text / press key | `text` / `key`, `modifiers?` |
 | `screenshot` | capture the tab (vision) | `fullPage?` |
 | `eval` | run JS in the page | `script` |
-| `axTree` / `visibleElements` / `links` / `text` | read the page | `tabId?` |
-| `network` / `console` | recent requests / console | `limit?` |
+| `axTree` / `visibleElements` / `links` / `text` | read the page | `tabId?`; narrow `axTree` with `role?`/`name?`/`interestingOnly?`/`maxDepth?`/`limit?` |
+| `network` | recent requests, **one response body**, or a HAR | `filter?`/`status?`/`xhr?`/`limit?` · `bodyOf:"<id>"` or `bodyFor:<n>` · `har:true` |
+| `console` | recent console output | `limit?` |
 | `axClick` | click an AX element, hit-tested first | `elementIndex`, `button?`, `clickCount?`, `force?` |
 | `axSetValue` / `axSelectOption` | set a field / pick a `&lt;select&gt;` option | `elementIndex` + `value` or `optionIndex`/`option`/`value` |
 | `axAutoFill` | fill a whole form in one round trip | `fields: [{label\|name\|selector, value, optional?}]` |
@@ -70,6 +71,13 @@ which connected browser when several are running). A few actions:
 | `dialogList` / `handleDialog` | inspect and resolve blocking dialogs | `action: accept / dismiss`, `promptText?` |
 | `waitFor` | poll until a condition holds | `condition`, `selector?`, `text?`, `url?`, `timeoutMs?` |
 | `axScreenshot` / `readPage` | PNG of one element / page as markdown | `elementIndex` or `selector` / `maxChars?` |
+
+Selector-based commands (`click`/`fill`/`type`/`hover`/`text`/`html`/`scrollTo`/
+`axUploadFiles`/`axAutoFill`) **pierce open shadow roots**, so a CSS selector reaches
+inside web components the way the AX actions already could. Only open roots are walkable —
+a closed root is opaque to page JS by design. `pageStructure` reports how many shadow
+roots / custom elements a page has, and `hover` now accepts `elementIndex` like every
+other AX action.
 
 When a screenshot is taken, Yuki (with a vision model) **sees** the page, the same way
 the built-in `browser_screenshot` works.

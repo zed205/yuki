@@ -230,13 +230,35 @@ export class BrowserExtension {
         text = typeof result?.text === 'string' ? (result.text || '(no text)') : jstr(result);
         break;
       case 'html':
-        text = typeof result?.html === 'string' ? (result.html || '(no html)') : jstr(result);
-        break;
-      case 'axTree':
-        text = typeof result?.tree === 'string'
-          ? (typeof result.indexed === 'number' ? `[${result.indexed} actionable elements indexed — use axClick/axSetValue/axType with an element_index]\n\n` : '') + result.tree
+        // The extension names the web component a deep-query fragment came from;
+        // without that, "found nothing" and "found it inside a widget" read the same.
+        text = typeof result?.html === 'string'
+          ? ((result.shadow ? `From inside ${result.shadow}:\n` : '') + (result.html || '(no html)'))
           : jstr(result);
         break;
+      case 'axTree': {
+        if (typeof result?.tree !== 'string') { text = jstr(result); break; }
+        const m = result.meta;
+        const head: string[] = [];
+        if (typeof result.indexed === 'number') {
+          // With a filter the tree only *shows* some of what is indexed, and
+          // pretending otherwise invites the model to guess an index that was
+          // never printed. Say exactly how many are visible.
+          const shown = m && typeof m.indexed === 'number' ? m.indexed : result.indexed;
+          head.push(`[${shown} actionable element(s) indexed in this view — use axClick/axSetValue/axType with an element_index]`);
+        }
+        if (m) {
+          const filterBits: string[] = [];
+          if (m.filter?.role) filterBits.push(`role=${m.filter.role}`);
+          if (m.filter?.name) filterBits.push(`name~"${m.filter.name}"`);
+          if (m.interestingOnly) filterBits.push('interestingOnly');
+          if (m.maxDepth != null) filterBits.push(`maxDepth=${m.maxDepth}`);
+          if (filterBits.length) head.push(`[filtered: ${filterBits.join(', ')} — ${m.total} AX node(s) scanned, ${m.shown} line(s) shown]`);
+          if (m.truncated) head.push(`[CUT at ${m.limit} lines — indices past the cut do not exist; narrow with role/name or raise limit]`);
+        }
+        text = (head.length ? head.join('\n') + '\n\n' : '') + result.tree;
+        break;
+      }
       case 'axClick':
         text = result?.clicked
           ? `Clicked AX element #${result.elementIndex} (${result.role || 'node'}) at (${result.x},${result.y})` +
@@ -333,7 +355,7 @@ export class BrowserExtension {
         break;
       case 'visibleElements':
         text = Array.isArray(result?.elements) && result.elements.length
-          ? result.elements.map((e: any) => `<${e.tag}> "${e.text || ''}" @ (${e.x},${e.y}) ${e.width}x${e.height}${e.href ? ' ' + e.href : ''}`).join('\n')
+          ? result.elements.map((e: any) => `<${e.tag}> "${e.text || ''}" @ (${e.x},${e.y}) ${e.width}x${e.height}${e.href ? ' ' + e.href : ''}${e.shadow ? ` [in ${e.shadow}]` : ''}`).join('\n')
           : '(no interactive elements)';
         break;
       case 'pageStructure':
@@ -341,7 +363,12 @@ export class BrowserExtension {
           const lines = [
             `Title: ${result.title || '(none)'}`,
             `URL: ${result.url || ''}`,
-            `Ready: ${result.readyState || '?'} · links: ${result.linkCount ?? '?'} · forms: ${result.formCount ?? '?'} · captcha: ${result.captcha ? 'yes' : 'no'}`,
+            `Ready: ${result.readyState || '?'} · links: ${result.linkCount ?? '?'} · forms: ${result.formCount ?? '?'}` +
+            // Web components hide most of their content from a DOM scrape, so
+            // say up front how much of the page lives behind a shadow root.
+            (result.shadowRoots ? ` · shadow roots: ${result.shadowRoots}` : '') +
+            (Array.isArray(result.customElements) && result.customElements.length ? ` · custom elements: ${result.customElements.join(', ')}` : '') +
+            ` · captcha: ${result.captcha ? 'yes' : 'no'}`,
             Array.isArray(result.headings) && result.headings.length
               ? 'Headings:\n' + result.headings.map((h: any) => `  ${h.t}: ${h.text}`).join('\n')
               : '',
@@ -351,11 +378,45 @@ export class BrowserExtension {
           text = jstr(result);
         }
         break;
-      case 'network':
-        text = Array.isArray(result?.requests) && result.requests.length
-          ? result.requests.map((r: any) => `${r.method || ''} ${r.status != null ? r.status : '—'} ${r.url}`).join('\n')
-          : '(no captured requests yet)';
+      case 'network': {
+        // Response body of one request — the whole point of the action, so it
+        // gets the most compact presentation possible.
+        if (result && typeof result.body === 'string') {
+          const bits = [
+            `Response body of ${result.status != null ? result.status + ' ' : ''}${result.url}`,
+            `  id=${result.requestId}${result.mimeType ? ` · ${result.mimeType}` : ''}` +
+            (result.bytes != null ? ` · ${result.bytes} bytes on the wire` : '') +
+            (result.encoding === 'base64' ? ' · base64' : ''),
+          ];
+          if (result.binaryNote) text = bits[0] + '\n' + bits[1] + `\n(${result.binaryNote})`;
+          else {
+            text = bits.join('\n') +
+              (result.truncated ? `\n(first ${result.maxChars} of ${result.totalChars} chars — re-run with a larger maxChars)` : '') +
+              '\n\n' + (result.body || '(empty body)');
+          }
+          break;
+        }
+        if (result?.har) {
+          const n = result.entries ?? result.har?.log?.entries?.length ?? 0;
+          text = `HAR 1.2 log for this tab — ${n} entr${n === 1 ? 'y' : 'ies'} (bodies omitted; use network{bodyOf} per request):\n` + jstr(result.har);
+          break;
+        }
+        if (result?.note && (!Array.isArray(result.requests) || !result.requests.length) && !result?.requests?.length) {
+          text = `(no captured requests yet) ${result.note}`;
+          break;
+        }
+        if (!Array.isArray(result?.requests) || !result.requests.length) { text = '(no captured requests match)'; break; }
+        text = result.requests.map((r: any) =>
+          `#${r.n} ${r.method || ''} ${r.status != null ? r.status : '—'} ${r.url}` +
+          `${r.ms != null ? ` (${r.ms}ms` : ''}${r.size != null ? `, ${r.size}b` : ''}${r.ms != null || r.size != null ? ')' : ''}` +
+          `${r.type ? ` [${r.type}]` : ''}${r.fromCache ? ' cache' : ''}${r.errorText ? ` ✗ ${r.errorText}` : ''}\n    id=${r.id}${r.bodyAvailable ? '' : ' (no body available)'}`
+        ).join('\n');
+        if (result.matched != null && result.scanned != null && result.matched !== result.scanned) {
+          text += `\n${result.matched} of ${result.scanned} captured request(s) match the filter`;
+        }
+        if (result.note) text += '\n' + result.note;
         break;
+      }
       case 'console':
         text = Array.isArray(result?.messages) && result.messages.length
           ? result.messages.map((m: any) => `[${m.level || 'log'}] ${m.text}`).join('\n')
