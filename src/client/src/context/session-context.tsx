@@ -136,9 +136,15 @@ export interface SessionContextValue {
   // Sub-agent capacity reported by the server (subagent:list slots).
   subAgentSlots: number;
 
-  // Compaction indicator state (Ready / Busy / Done / Failed)
+  // Compaction indicator state (Ready / Busy / Done / Failed) — driven by the
+  // manual "Compaction" control in the composer options drawer.
   compactState: 'ready' | 'busy' | 'done' | 'failed';
 
+  // True while the server is actively running a compaction round-trip (automatic
+  // mid-turn compaction or a manual trigger). Drives the "Compacting context…"
+  // bubble in the transcript so the user can tell the pause is compaction, not
+  // a hung model.
+  compacting: boolean;
   // When the server reverts a message it echoes the text back; the composer
   // refills its input from this (nonce-bumped so repeats re-trigger).
   revertFill: { text: string; nonce: number } | null;
@@ -200,6 +206,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [structuredModels, setStructuredModels] = useState<StructuredModel[]>([]);
   const [subAgentSlots, setSubAgentSlots] = useState(0);
   const [compactState, setCompactState] = useState<'ready' | 'busy' | 'done' | 'failed'>('ready');
+  const [compacting, setCompacting] = useState(false);
   const [revertFill, setRevertFill] = useState<{ text: string; nonce: number } | null>(null);
   const { showToast, showSuccess, showError } = useToaster();
 
@@ -256,6 +263,42 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [notificationsEnabled]);
   const pendingCompactionRefreshRef = useRef(false);
+  // Mirrors the "compacting" indicator so WS handlers/watchdog never read a
+  // stale closure, and holds the watchdog that force-clears the indicator if
+  // the server's completion event is ever lost.
+  const compactingRef = useRef(false);
+  const compactionWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearCompactionWatchdog = useCallback(() => {
+    if (compactionWatchdogRef.current) {
+      clearTimeout(compactionWatchdogRef.current);
+      compactionWatchdogRef.current = null;
+    }
+  }, []);
+
+  const beginCompactionIndicator = useCallback(() => {
+    clearCompactionWatchdog();
+    compactingRef.current = true;
+    setCompacting(true);
+    // Safety net: a compaction round-trip is bounded by the LLM timeout, so if
+    // no compacted/compact-failed event lands within it, drop the indicator.
+    compactionWatchdogRef.current = setTimeout(() => {
+      compactionWatchdogRef.current = null;
+      if (compactingRef.current) {
+        compactingRef.current = false;
+        setCompacting(false);
+      }
+    }, 180000);
+  }, [clearCompactionWatchdog]);
+
+  const endCompactionIndicator = useCallback(() => {
+    clearCompactionWatchdog();
+    if (compactingRef.current) {
+      compactingRef.current = false;
+      setCompacting(false);
+    }
+  }, [clearCompactionWatchdog]);
+
 
   const setConfig = useCallback((v: Partial<SessionConfig>) => {
     setConfigState((prev) => ({ ...prev, ...v }));
@@ -435,6 +478,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (sid) void loadSession(sid);
     }
   }, [isWaiting, loadSession]);
+
+  // Belt-and-braces: a compaction indicator must never outlive the turn that
+  // started it. If the server signals a start but the completion event is lost
+  // (compaction failed without a reason, socket hiccup, stop pressed mid-
+  // summarization), this clears the bubble as soon as the turn settles.
+  useEffect(() => {
+    if (!isWaiting && compactingRef.current) {
+      clearCompactionWatchdog();
+      setCompacting(false);
+    }
+  }, [isWaiting, clearCompactionWatchdog]);
 
   // Merge a sub-agent event into the subagents list.
   const upsertSubAgent = useCallback((agentId: string, patch: Partial<SubAgentInfo>) => {
@@ -1101,10 +1155,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     // --- Context compaction ---
 
     unsubs.push(
-      on('context:compacted', (data) => {
-        setCompactState('done');
+      on('context:compact-start', (data) => {
         const cd = data as { sessionId?: string };
         const sid = currentSessionRef.current;
+        // Ignore a compaction that belongs to a different session.
+        if (sid && cd.sessionId && cd.sessionId !== sid) return;
+        beginCompactionIndicator();
+      }),
+    );
+
+    unsubs.push(
+      on('context:compacted', (data) => {
+        setCompactState('done');
+
+        const cd = data as { sessionId?: string };
+        const sid = currentSessionRef.current;
+        const isOwnSession = !cd.sessionId || !sid || cd.sessionId === sid;
+        // A compaction that finished in some other session must not clear this
+        // session's in-flight indicator.
+        if (isOwnSession) endCompactionIndicator();
+
         // Dev preview of transcript pruning: the turns a compaction folded into
         // the summary leave the transcript window the moment it completes, so
         // React sheds those nodes without waiting on the REST refresh. Skip when
@@ -1135,6 +1205,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       on('context:compact-failed', (data) => {
         const cd = data as { error?: string; reason?: string };
         showError(cd.error || cd.reason || 'Context compaction failed');
+        endCompactionIndicator();
         setCompactState('failed');
         setTimeout(() => {
           if (!isWaitingRef.current) setCompactState('ready');
@@ -1362,7 +1433,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }));
 
     return () => unsubs.forEach((u) => u());
-  }, [messageRouter, setConfig, loadSession, upsertSubAgent, showToast, showSuccess, showError, send]);
+  }, [messageRouter, setConfig, loadSession, upsertSubAgent, showToast, showSuccess, showError, send, beginCompactionIndicator, endCompactionIndicator]);
 
   // -----------------------------------------------------------------
   // Actions
@@ -1510,6 +1581,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       structuredModels,
       subAgentSlots,
       compactState,
+      compacting,
       revertFill,
       sendMessage,
       stopResponse,
@@ -1532,7 +1604,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       notificationsEnabled, activeModel, models, config, currentSessionId,
       forkedParentId, messageForks, currentProjectId, activeSessionId, sessions, voiceMode, promptTokens,
       maxTokens, tools, mcpServers, plan, subagents, structuredModels,
-      subAgentSlots, compactState, revertFill, setConfig, sendMessage,
+      subAgentSlots, compactState, compacting, revertFill, setConfig, sendMessage,
       stopResponse, switchSession, createSession, deleteSession,
       renameSession, switchModel, forkSession, moveSession, compactContext,
       revertMessage, toggleTool, toggleMcp, refreshMcp, killSubAgent,

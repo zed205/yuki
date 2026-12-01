@@ -84,6 +84,7 @@ export function ChatPanel(props: ChatPanelProps) {
     messageForks,
     switchSession,
     compactContext,
+    compacting,
     forkSession,
     revertMessage,
   } = useSession();
@@ -278,11 +279,39 @@ export function ChatPanel(props: ChatPanelProps) {
               );
             })}
             {/* Typing indicator (legacy "Yuki is processing...") while a turn is in flight */}
-            {busy && (
+            {busy && !compacting && (
               <div className="flex justify-start">
                 <div className="rounded-2xl rounded-bl-md border border-[#30363d] bg-[#161b22] px-4 py-2 text-xs text-[#8b949e]">
                   Yuki is processing
                   <span className="animate-pulse">...</span>
+                </div>
+              </div>
+            )}
+            {/* Compaction indicator — a compaction is a real round-trip to the
+                summarizer and can take several seconds. Shown instead of the
+                generic processing bubble so the user knows WHY the turn is
+                paused (and that nothing has hung). */}
+            {compacting && (
+              <div className="flex justify-start">
+                <div className="rounded-2xl rounded-bl-md border border-[#30363d] bg-[#161b22] px-4 py-2 text-xs text-[#8b949e]">
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="mr-2 shrink-0 text-[#58a6ff]"
+                  >
+                    <path d="M21 12V7H7a5 5 0 0 1 0-10h1" />
+                    <path d="M3 12a9 9 0 0 0 15 6.7L22 16" />
+                    <path d="M21 17v4h-4" />
+                  </svg>
+                  <span className="text-[#c9d1d9]">Compacting context</span>
+                  <span className="ml-1 inline-block h-3 w-1.5 animate-pulse bg-[#58a6ff] align-middle" />
                 </div>
               </div>
             )}

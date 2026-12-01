@@ -138,6 +138,26 @@ const STALL_MIN_REASONING_CHARS = 200;
 const MAX_STALL_RECOVERIES = 2;
 
 /**
+ * True when an LLM error is the provider rejecting the prompt for exceeding the
+ * context window (a context-length 400). This is the last-resort signal: the
+ * budget prediction said "fits" but the engine disagreed, so we compact and
+ * retry once instead of surfacing a raw error and dropping the turn.
+ */
+function isContextOverflowError(err: any): boolean {
+  const status = err?.status ?? err?.statusCode ?? (err as any)?.response?.status;
+  // A 413 (payload too large) is an overflow on its own.
+  if (status === 413) return true;
+  if (status !== 400 && status !== 502) return false;
+  const msg = String(err?.message ?? '').toLowerCase();
+  // Covers llama.cpp ("exceeded its context size", "n_ctx"), vLLM ("maximum
+  // context length is", "larger than the maximum model length", "max_model_len",
+  // "requested input tokens"), Ollama ("context size has been exceeded",
+  // "reduce your prompt") and OpenAI ("prompt is too long").
+  return /context (window|length|size)|maximum context length|max_model_len|n_ctx|reduce your prompt|prompt is too (long|large)|input too (long|large)|too many tokens|prompt (is )?too (long|large)|larger than the maximum (model )?length|requested (input )?tokens.{0,30}(is )?(larger|greater|exceeds)|exceeds? (the )?(context|prompt|model).{0,20}(size|limit|window|length)|context (size|window|length).{0,20}(exceed|exceeded)/.test(msg);
+}
+
+
+/**
  * Repair a response whose visible content contains a stray close-think tag that
  * the server passed through instead of consuming it as the boundary. When there
  * is essentially nothing after that tag, the text before it is leaked reasoning,
@@ -514,6 +534,10 @@ export class Agent {
     // Count of degenerate-response recoveries performed this user turn. Capped
     // (MAX_STALL_RECOVERIES) so a persistently degenerate model cannot loop.
     let stallRecoveries = 0;
+    // Last-resort overflow recoveries: the provider rejected a request as too
+    // long (prediction said it fit). Each rejection forces one compaction +
+    // rebuild + resend; capped so a session that cannot fit at all cannot loop.
+    let overflowRecoveries = 0;
     // The "current" user message for request rebuilds (compaction). Normally
     // the original user message, but a steer replaces it so post-compaction
     // rebuilds replay the steer, not the stale original.
@@ -588,9 +612,11 @@ export class Agent {
 
       // Context is re-checked every iteration, not just once per user turn: a
       // single long tool loop can otherwise grow the prompt past the window.
-      const guard = midTurnCompactions < 2
-        ? await this.enforceContextBudget(messages, session, config, ws, turnUserMessage, turnImages, systemPrompt)
-        : 'ok';
+      // The guard ALWAYS runs — it never short-circuits. The compaction cap now
+      // lives inside enforceContextBudget, so once the cap is spent the guard
+      // still measures the window and halts the turn gracefully instead of
+      // letting an oversized request reach the provider and blow the context.
+      const guard = await this.enforceContextBudget(messages, session, config, ws, turnUserMessage, turnImages, systemPrompt, midTurnCompactions);
       if (guard === 'halt') {
         session.updatedAt = new Date();
         this.running = false;
@@ -611,14 +637,40 @@ export class Agent {
       this.lastRequestChars = requestChars(messages) + this.toolDefsOverheadChars();
 
       let response;
+      // Track whether the failed call had already streamed anything to the UI.
+      // A context-length rejection fires at prefill (before any token), so
+      // normally nothing was sent and a compacted resend is safe; if content
+      // did stream we must not resend into the same bubble (double render).
+      let streamedAny = false;
       try {
         response = await this.callLLM(messages, config, this.abortController?.signal,
-          (thinkingChunk) => this.sendToClient(ws, 'thinking:chunk', { chunk: thinkingChunk, messageId: streamMsgId, sessionId: session.id }),
-          (contentChunk) => this.sendToClient(ws, 'chat:chunk', { chunk: contentChunk, messageId: streamMsgId, sessionId: session.id }),
+          (thinkingChunk) => { streamedAny = true; this.sendToClient(ws, 'thinking:chunk', { chunk: thinkingChunk, messageId: streamMsgId, sessionId: session.id }); },
+          (contentChunk) => { streamedAny = true; this.sendToClient(ws, 'chat:chunk', { chunk: contentChunk, messageId: streamMsgId, sessionId: session.id }); },
           undefined, session.id, session.disabledTools,
         );
       } catch (llmErr: any) {
         console.error(`[agent] LLM call failed: ${llmErr?.message}`);
+
+        // Last-resort context overflow: the budget prediction said the request
+        // fit, but the provider rejected it as too long. This is precisely the
+        // "ran out of context and compaction never kicked in" case. Force one
+        // compaction + rebuild + resend instead of surfacing a raw error. Capped
+        // (overflowRecoveries) so a session that cannot fit at all cannot loop.
+        if (!streamedAny && !this.cancelled && isContextOverflowError(llmErr) && overflowRecoveries < 2) {
+          overflowRecoveries++;
+          midTurnCompactions++;
+          console.log(`[agent] context-length rejection — forcing compaction (recovery ${overflowRecoveries}/2)`);
+          // compactConversation emits the "compacting…" indicator itself.
+          const reason = await this.compactConversation(session, config, ws);
+          if (reason === '') {
+            messages = this.buildRequestMessages(session, config, turnUserMessage, turnImages, systemPrompt);
+            // Re-attach any pending background report block after the rebuild.
+            reportBlockPending = reportBlock.length > 0;
+            continue;
+          }
+          console.warn(`[agent] overflow compaction could not proceed: ${reason}`);
+        }
+
         response = { content: `Error calling LLM: ${llmErr?.message}`, toolCalls: undefined, reasoningContent: '', usage: undefined };
       }
 
@@ -2471,6 +2523,7 @@ export class Agent {
     userMessage: string,
     images: string[],
     systemPrompt: string,
+    midTurnCompactions = 0,
   ): Promise<'ok' | 'compacted' | 'halt'> {
     const cm = config.contextManagement;
     if (!cm?.enabled) return 'ok';
@@ -2481,22 +2534,49 @@ export class Agent {
     if (projected <= ctxWindow * (cm.compactionThreshold ?? 0.85)) return 'ok';
 
     const atWall = projected > ctxWindow * (cm.hardStopThreshold ?? 0.95);
+    const cap = cm.maxMidTurnCompactions ?? 3;
     console.log(
       `[agent] budget guard: projected=${projected}/${ctxWindow} ` +
-      `(base=${this.lastActualTokens || session.lastPromptTokens || 0}, cpt=${resolveCharsPerToken(session, cm).toFixed(2)})`,
+      `(base=${this.lastActualTokens || session.lastPromptTokens || 0}, cpt=${resolveCharsPerToken(session, cm).toFixed(2)}, ` +
+      `compactions=${midTurnCompactions}/${cap}${atWall ? ' AT-WALL' : ''})`,
     );
 
+    // The cap only limits how many times a single user turn may compact — it
+    // never disables the measurement. Once the cap is spent the guard keeps
+    // watching the window and, at the hard stop, halts the turn cleanly instead
+    // of letting a request the provider will reject (a context-length 400) go
+    // out. This is what previously let a long tool loop run the context dry.
+    if (midTurnCompactions >= cap) {
+      if (atWall) {
+        console.warn('[agent] halting turn: mid-turn compaction cap spent and context at the wall');
+        this.sendToClient(ws, 'chat:response', {
+          message:
+            'I stopped because this session ran out of context window and there was nothing left to compact. ' +
+            'Start a new session, or ask me to work in smaller pieces — the earlier findings are summarized in the anchored summary.',
+          reasoningContent: '',
+          messageId: '',
+          sessionId: session.id,
+        });
+        return 'halt';
+      }
+      return 'ok';
+    }
+
+    // The "compacting…" start signal is emitted by compactConversation itself
+    // (single funnel for every compaction path, and it only fires when a
+    // round-trip is actually going to the model — not on a "nothing to compact"
+    // bail-out). So the guard just calls it.
     const compacted = await this.compactConversation(session, config, ws);
     // Success returns '' (the session was rewritten) — tell the caller to rebuild.
     if (compacted === '') return 'compacted';
 
-    // Nothing could be reclaimed â€” either the turn is tiny or compaction failed.
+    // Nothing could be reclaimed — either the turn is tiny or compaction failed.
     if (atWall) {
       console.warn('[agent] halting turn: context window exhausted and nothing left to compact');
       this.sendToClient(ws, 'chat:response', {
         message:
           'I stopped because this session ran out of context window and there was nothing left to compact. ' +
-          'Start a new session, or ask me to work in smaller pieces â€” the earlier findings are summarized in the anchored summary.',
+          'Start a new session, or ask me to work in smaller pieces — the earlier findings are summarized in the anchored summary.',
         reasoningContent: '',
         messageId: '',
         sessionId: session.id,
@@ -2561,6 +2641,16 @@ export class Agent {
 
     const beforeTokens = this.estimateSessionTokens(session, config);
     const resultLimit = Math.min(this.storedResultLimit(config), 8000);
+
+    // Single place that emits the start signal: every compaction path (turn-
+    // start guard, per-iteration guard, manual client trigger) funnels through
+    // here, and this sits past the early bail-outs so the indicator only covers
+    // a round-trip that is actually going to the model.
+    this.sendToClient(ws, 'context:compact-start', {
+      sessionId: session.id,
+      beforeTokens,
+      ctxWindow,
+    });
 
     try {
       const summary = await this.summarizeForAnchor(toSummarize, prevSummary, cm, ctxWindow, resultLimit, cpt, imageTokens);

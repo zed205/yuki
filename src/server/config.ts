@@ -107,6 +107,7 @@ const defaultConfig: Config = {
     toolResultMaxChars: 16000,
     charsPerToken: 3.0,
     stagedSummaryBudget: 0.5,
+    maxMidTurnCompactions: 3,
   },
   rawLLMLog: {
     enabled: false,

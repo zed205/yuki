@@ -15,6 +15,12 @@ export interface ContextManagementConfig {
   // Fraction of the context window a single summarization request may occupy
   // before the summarization itself is staged across multiple calls.
   stagedSummaryBudget: number;
+  // Max mid-turn compactions allowed within one user turn. Once exhausted the
+  // budget guard still runs every iteration (it must — otherwise context runs
+  // unchecked), but it stops attempting to compact and instead halts the turn
+  // gracefully at the hard stop. Bounds compaction thrash without disabling the
+  // context check.
+  maxMidTurnCompactions?: number;
 }
 
 export interface RawLLMLogConfig {
