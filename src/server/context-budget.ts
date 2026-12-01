@@ -43,7 +43,13 @@ export function textTokens(text: string | undefined | null, cpt: number): number
 
 /** Token cost of an OpenAI-style content field (plain string or multimodal array). */
 export function contentTokens(content: unknown, cpt: number, imageTokensPerImage: number): number {
-  if (typeof content === 'string') return textTokens(content, cpt);
+  if (typeof content === 'string') {
+    // A raw image blob (base64 PNG/JPEG) costs the model one image, NOT its
+    // character count. Without this a screenshot replayed into history is
+    // charged at chars/cpt (~70k tokens), inflating the context label and
+    // desyncing it from the compaction guard.
+    return isImageResult(content) ? imageTokensPerImage : textTokens(content, cpt);
+  }
   if (Array.isArray(content)) {
     let total = 0;
     for (const part of content as any[]) {
@@ -74,7 +80,13 @@ export function sessionMessageTokens(msg: Message, cpt: number, imageTokensPerIm
   if (msg.reasoningContent) total += textTokens(msg.reasoningContent, cpt);
   for (const tc of msg.toolCalls || []) {
     total += textTokens(JSON.stringify(tc.parameters ?? {}), cpt) + PER_TOOL_CALL_OVERHEAD_TOKENS;
-    if (tc.result) total += textTokens(tc.result, cpt);
+    if (tc.result) {
+      // A raw image tool-result replayed as a plain-text tool message costs the
+      // base64 character count if charged as text (~70k tokens for one 900px
+      // shot). Charge it as a single image instead so the label can never blow
+      // past the real cost and desync from the compaction guard.
+      total += isImageResult(tc.result) ? imageTokensPerImage : textTokens(tc.result, cpt);
+    }
   }
   return total;
 }

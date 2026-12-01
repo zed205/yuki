@@ -186,11 +186,23 @@ function isDegenerateFinalAnswer(response: { content?: string; reasoningContent?
   return content.length <= STALL_TINY_ANSWER_CHARS && reasoning.length >= STALL_MIN_REASONING_CHARS;
 }
 
-/** Tools whose results are binary payloads â€” truncating them destroys the data. */
+/** Tools whose results are binary payloads — truncating them destroys the data. */
 const IMAGE_RESULT_TOOLS = new Set([
   'desktop_screenshot', 'desktop_snapshot_region', 'desktop_viewport',
   'browser_screenshot', 'view_image',
 ]);
+
+/**
+ * Stand-in stored in history in place of a screenshot's raw base64 payload.
+ * The image has already been shown to the model (live, multimodal) and to the
+ * user, so replaying its base64 on every later turn is pure waste — and as
+ * plain text it costs ~70k tokens for one screenshot. The tool_call pairing
+ * (id) is preserved so the transcript stays valid; only the giant payload is
+ * replaced with this short note.
+ */
+function imageResultPlaceholder(name: string, full: string): string {
+  return `[${name} captured an image (${full.length} chars of base64). The image was shown when it was taken and is not re-sent to the model.]`;
+}
 
 /**
  * Tools a sub-agent may not use. Spawning/agent-management is excluded so
@@ -2301,7 +2313,15 @@ export class Agent {
         messages.push(entry);
         for (const tc of msg.toolCalls) {
           if (tc.result) {
-            messages.push({ role: 'tool', tool_call_id: tc.id, content: tc.result });
+            // Safety-net for sessions saved before image payloads were
+            // replaced with a note: a raw base64 tool result replayed as
+            // plain text costs ~70k tokens per screenshot. Swap it for the
+            // same compact note on the way out (stored copy unchanged here,
+            // so no re-persist churn).
+            const replayResult = (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(tc.result))
+              ? imageResultPlaceholder(tc.name, tc.result)
+              : tc.result;
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: replayResult });
           }
         }
       } else {
@@ -2398,8 +2418,17 @@ export class Agent {
     let capped = false;
     const toolCalls = msg.toolCalls.map(tc => {
       const full = tc.result || '';
+      // A screenshot has already been shown to the model (multimodal, live) and
+      // to the user. Keeping its base64 in the stored copy means every LATER
+      // turn replays it as a plain-text tool message (~70k tokens for one 900px
+      // shot) — inflating the estimate and desyncing it from the compaction
+      // guard. Replace the payload with a short note; the tool_call id is kept
+      // so pairing stays valid.
+      if (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(full)) {
+        capped = true;
+        return { ...tc, result: imageResultPlaceholder(tc.name, full) };
+      }
       if (!full || full.length <= limit) return tc;
-      if (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(full)) return tc;
       capped = true;
       return { ...tc, result: capToolResult(tc.name, tc.parameters, full, limit) };
     });
@@ -2759,10 +2788,16 @@ export class Agent {
       entries.push(entry);
       for (const tc of m.toolCalls || []) {
         if (tc.result) {
+          // capToolResult passes image payloads through untouched, so a raw
+          // base64 screenshot would flood the summarization request. Fold it
+          // to the same compact note the transcript uses.
+          const summarized = (IMAGE_RESULT_TOOLS.has(tc.name) || isImageResult(tc.result))
+            ? imageResultPlaceholder(tc.name, tc.result)
+            : capToolResult(tc.name, tc.parameters, tc.result, resultLimit);
           entries.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: capToolResult(tc.name, tc.parameters, tc.result, resultLimit),
+            content: summarized,
           });
         }
       }
