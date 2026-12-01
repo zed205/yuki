@@ -75,9 +75,13 @@ const AUTOFILL_SRC = src; // kept for the expression rebuild below
 
 // Rebuild the exact page expression axAutoFillCmd sends and validate it parses.
 // This is the guard against escape/duplication bugs when splicing helper sources.
+// resolve() now calls __q/__qa/__id/__shadowPath, so DEEP_QUERY_BODY must lead
+// the expression exactly as the extension splices it — a mismatch here is what
+// made the autofill checks fail with values never applied.
 function autofillExpr(fields) {
   const start = AUTOFILL_SRC.indexOf('const AX_AUTOFILL_BODY = `');
-  return '(function(){\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' + JSON.stringify(fields) + ';\n' +
+  const DEEP = helperSource('DEEP_QUERY_BODY');
+  return '(function(){\n' + DEEP + '\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' + JSON.stringify(fields) + ';\n' +
     AUTOFILL + '\n})()';
 }
 {
@@ -136,7 +140,9 @@ function decl(name) {
 {
   const bundle = [
     decl('AX_ACTIONABLE_ROLES'), decl('AX_SETTABLE_ROLES'), decl('truncate'),
+    decl('AX_NOISE_ROLES'), decl('AX_TREE_DEFAULT_LIMIT'), decl('axIsNoiseRole'),
     decl('axNodeProperty'), decl('axBoolProperty'), decl('axNodeActionable'), decl('axNodeValueSettable'),
+    decl('axLineBrief'), decl('axNodeMatchesFilter'), decl('axUsefulSets'),
     'let axSeq = 0;', decl('captureAxTree'),
     'globalThis.__cap = captureAxTree;',
   ].join('\n');
@@ -175,6 +181,194 @@ function decl(name) {
       console.log('  \u2717 captureAxTree run: ' + e.message);
       failed++; failures.push('captureAxTree run');
     }
+  }
+}
+
+// ---- axTree filters + the index/truncation invariant (gap #20/#21) ----------
+{
+  let cap = null;
+  try { cap = new Function([
+    decl('AX_ACTIONABLE_ROLES'), decl('AX_SETTABLE_ROLES'), decl('truncate'),
+    decl('AX_NOISE_ROLES'), decl('AX_TREE_DEFAULT_LIMIT'), decl('axIsNoiseRole'),
+    decl('axNodeProperty'), decl('axBoolProperty'), decl('axNodeActionable'), decl('axNodeValueSettable'),
+    decl('axLineBrief'), decl('axNodeMatchesFilter'), decl('axUsefulSets'),
+    'let axSeq = 0;', decl('captureAxTree'), 'return captureAxTree;',
+  ].join('\n'))(); } catch (e) {
+    check('filter bundle parses', false, e.message);
+  }
+  if (cap) {
+    const N = (id, role, name, parent) => ({
+      nodeId: id, role: { value: role }, name: name ? { value: name } : undefined,
+      properties: [], childIds: [], backendDOMNodeId: id * 10, parentId: parent, ignored: role === 'generic',
+    });
+    // Fixture shaped like a real page:
+    //   RootWebArea "Page"
+    //     generic "Shell"
+    //       generic                        <- pure scaffolding, no name
+    //         navigation "Main"
+    //           link "Home" / link "Docs"
+    //         generic                      <- scaffolding again
+    //           StaticText > InlineTextBox <- the text-run pairs Chrome emits
+    //                                        by the hundred
+    //       heading "Settings"
+    //       textbox "Email address"
+    //       button "Save"
+    const st1 = N(21, 'StaticText', 'Email address is used for sign-in');
+    const it1 = N(22, 'InlineTextBox', 'Email address is used for sign-in');
+    st1.childIds = [22];
+    const inner = N(11, 'generic');
+    const nav = N(12, 'navigation', 'Main');
+    const home = N(13, 'link', 'Home');
+    const docs = N(14, 'link', 'Docs');
+    nav.childIds = [13, 14];
+    const head = N(15, 'heading', 'Settings');
+    const wrap2 = N(16, 'generic');
+    wrap2.childIds = [21];
+    const email = N(17, 'textbox', 'Email address');
+    const save = N(18, 'button', 'Save');
+    inner.childIds = [12, 16];
+    const shell = N(2, 'generic', 'Shell');
+    shell.childIds = [11, 15, 17, 18];
+    const root = N(1, 'RootWebArea', 'Page');
+    root.childIds = [2];
+    const nodes = [root, shell, inner, nav, home, docs, head, wrap2, st1, it1, email, save];
+
+    const d = cap(nodes, 'u');
+    check('default tree prunes StaticText/InlineTextBox scaffolding', !/StaticText|InlineTextBox/.test(d.tree), d.tree.replace(/\n/g, ' | '));
+    check('default tree keeps actionable nodes', /link "Home"/.test(d.tree) && /button "Save"/.test(d.tree), d.tree.replace(/\n/g, ' | '));
+    check('default tree keeps named landmarks', /navigation "Main"/.test(d.tree) && /heading "Settings"/.test(d.tree), d.tree.replace(/\n/g, ' | '));
+    check('default tree drops unlabelled wrappers', (d.tree.match(/^- generic/gm) || []).length === 0, d.tree.replace(/\n/g, ' | '));
+    check('default tree reports hidden counts', d.meta.dropped.noise > 0 && /\] hidden|line\(s\) hidden/.test(d.tree), JSON.stringify(d.meta.dropped));
+    check('actionable count matches AX roles', d.meta.actionable === 4, JSON.stringify({ got: d.meta.actionable }));
+
+    const io = cap(nodes, 'u', { interestingOnly: true });
+    // interestingOnly = "controls only". A named *ancestor* of a control is
+    // still printed (it is the indentation that says where the control lives),
+    // but named things you can't act on — headings, prose — are not.
+    check('interestingOnly drops non-actionable landmarks/prose', !/heading "Settings"/.test(io.tree) && !/StaticText/.test(io.tree), io.tree.replace(/\n/g, ' | '));
+    check('interestingOnly still keeps the named ancestors of controls', /navigation "Main"/.test(io.tree), io.tree.replace(/\n/g, ' | '));
+    check('interestingOnly keeps every actionable node', /button "Save"/.test(io.tree) && /textbox "Email address"/.test(io.tree) && io.meta.indexed === 4, io.tree.replace(/\n/g, ' | '));
+    check('interestingOnly is smaller than the default tree', io.meta.shown < d.meta.shown, JSON.stringify({ io: io.meta.shown, def: d.meta.shown }));
+
+    const byRole = cap(nodes, 'u', { role: 'link' });
+    check('role filter prints only that role', /link "Home"/.test(byRole.tree) && !/button "Save"/.test(byRole.tree), byRole.tree.replace(/\n/g, ' | '));
+    check('role filter indexes only the matches', byRole.meta.indexed === 2, JSON.stringify({ indexed: byRole.meta.indexed }));
+    check('role filter adds an ancestor breadcrumb', /\u22EE/.test(byRole.tree), byRole.tree.replace(/\n/g, ' | '));
+
+    const byName = cap(nodes, 'u', { name: 'save' });
+    check('name filter is case-insensitive', /button "Save"/.test(byName.tree) && byName.meta.indexed === 1, byName.tree.replace(/\n/g, ' | '));
+
+    // The invariant that made this whole item a bug: a cut tree must never
+    // advertise an index whose line was thrown away.
+    const cut = cap(nodes, 'u', { limit: 3 });
+    const idxLines = (cut.tree.match(/idx=\d+/g) || []).length;
+    check('line limit is respected', cut.meta.shown <= 3 + 1 && cut.meta.truncated === true, JSON.stringify({ shown: cut.meta.shown, truncated: cut.meta.truncated }));
+    check('every advertised index is actually in the text', idxLines === cut.byIndex.size && cut.meta.indexed === idxLines, JSON.stringify({ lines: idxLines, indexed: cut.meta.indexed, tree: cut.tree.replace(/\n/g, ' | ') }));
+    check('truncation explains itself and the way out', /limit/.test(cut.tree) && /indexed/.test(cut.tree), cut.tree.replace(/\n/g, ' | '));
+
+    // Depth cap
+    const shallow = cap(nodes, 'u', { maxDepth: 1 });
+    check('maxDepth prunes deeper levels', !/button "Save"/.test(shallow.tree) && shallow.meta.dropped.depth > 0, JSON.stringify(shallow.meta.dropped));
+
+    // A cyclic childIds graph must not hang the worker.
+    const a = N(90, 'generic'), b = N(91, 'button', 'Loop');
+    a.childIds = [91]; b.childIds = [90];
+    const cycRoot = N(89, 'RootWebArea', 'C'); cycRoot.childIds = [90];
+    let hung = true;
+    try { cap([cycRoot, a, b], 'u'); hung = false; } catch { hung = false; }
+    check('cyclic childIds does not hang captureAxTree', hung === false, 'still running');
+
+    // maxDepth/limit sanitising happens in axTreeOpts (extension-only path),
+    // but the defaults live here.
+    check('default limit is the documented one', d.meta.limit === 900, JSON.stringify({ limit: d.meta.limit }));
+  }
+}
+
+// ---- axTree param sanitising (gap #20) ------------------------------------
+// The tree code is deliberately dumb; everything user-supplied is normalised
+// here, so this is the part that can hand back a nonsense limit.
+{
+  let opts = null;
+  try {
+    opts = new Function([decl('AX_TREE_DEFAULT_LIMIT'), decl('AX_TREE_MAX_LIMIT'),
+      decl('axTreeOpts'), '\nreturn axTreeOpts;'].join('\n'))();
+    check('axTreeOpts bundle parses', true);
+  } catch (e) {
+    check('axTreeOpts bundle parses', false, e.message);
+  }
+  if (opts) {
+    check('empty params yield an empty option set', Object.keys(opts({})).length === 0, JSON.stringify(opts({})));
+    check('blank role/name are ignored, not turned into a filter',
+      Object.keys(opts({ role: '  ', name: '' })).length === 0, JSON.stringify(opts({ role: '  ', name: '' })));
+    check('role and name are trimmed', opts({ role: ' Button ', name: '  Save ' }).role === 'Button' && opts({ role: ' Button ', name: '  Save ' }).name === 'Save', JSON.stringify(opts({ role: ' Button ', name: '  Save ' })));
+    check('limit is floored and capped at the documented max', opts({ limit: 99999 }).limit === 5000, JSON.stringify(opts({ limit: 99999 })));
+    check('limit below 1 is refused rather than silently producing nothing',
+      (() => { try { opts({ limit: 0 }); return false; } catch (e) { return /positive integer/.test(e.message); } })(), 'no usable error');
+    check('a non-numeric limit is refused too',
+      (() => { try { opts({ limit: 'lots' }); return false; } catch { return true; } })(), '');
+    check('maxDepth 0 is honoured (not treated as absent)', opts({ maxDepth: 0 }).maxDepth === 0, JSON.stringify(opts({ maxDepth: 0 })));
+    check('maxDepth is floored to an integer', opts({ maxDepth: 2.7 }).maxDepth === 2, JSON.stringify(opts({ maxDepth: 2.7 })));
+  }
+}
+
+// ---- network: filters, numbering and the HAR (gap #14) ---------------------
+// Pure functions lifted verbatim out of background.js and driven against a
+// synthetic ring buffer. The live suite proves getResponseBody works in a real
+// tab; this gate proves the *numbering and shape* a body handle depends on,
+// which is where the bugs actually hide.
+{
+  const REQBUF = [
+    { reqId: 'r1', url: 'https://ex.com/index.html', method: 'GET', type: 'Document', status: 200, statusText: 'OK', mimeType: 'text/html', startTs: 1, endTs: 1.25, encodedDataLength: 900, requestHeaders: [{ name: 'Accept', value: 'text/html' }], responseHeaders: [{ name: 'Content-Type', value: 'text/html' }] },
+    { reqId: 'r2', url: 'https://ex.com/api/ping', method: 'GET', type: 'XHR', status: 200, mimeType: 'application/json', startTs: 2, endTs: 2.1, encodedDataLength: 40 },
+    { reqId: 'r3', url: 'https://ex.com/api/log', method: 'POST', type: 'Fetch', status: 204, startTs: 3, endTs: 3.02 },
+    { reqId: 'r4', url: 'https://ex.com/api/status500', method: 'GET', type: 'XHR', status: 500, mimeType: 'application/json', startTs: 4, endTs: 4.4 },
+    { reqId: 'r5', url: 'https://ex.com/logo.png', method: 'GET', type: 'Image', status: 200, mimeType: 'image/png', startTs: 5, endTs: 5.9 },
+    { reqId: 'r6', url: 'https://ex.com/api/slow', method: 'GET', type: 'XHR', startTs: 6, endTs: 6.321, failed: true, errorText: 'net::ERR_ABORTED' },
+    { reqId: 'r7', url: 'https://ex.com/font.woff2', method: 'GET', type: 'Font', startTs: 7 },
+  ];
+  const bundle = [
+    decl('truncate'), decl('XHR_TYPES'), decl('filterNetwork'), decl('findNetwork'), decl('buildHar'),
+  ].join('\n');
+  let net = null;
+  try {
+    net = new Function('networkByTab', 'CONFIG', bundle + '\nreturn { filterNetwork, findNetwork, buildHar };')(
+      new Map([[7, REQBUF]]), { version: 'test' });
+    check('network helpers bundle parses', true);
+  } catch (e) {
+    check('network helpers bundle parses', false, e.message);
+  }
+  if (net) {
+    check('no filter keeps everything', net.filterNetwork(REQBUF, {}).length === REQBUF.length, String(REQBUF.length));
+    check('filter is a case-insensitive URL substring',
+      net.filterNetwork(REQBUF, { filter: '/API/Ping' }).map((e) => e.reqId).join() === 'r2', '');
+    check('urlIncludes is the same filter under its older name', net.filterNetwork(REQBUF, { urlIncludes: 'api' }).length === 4, '');
+    check('status filter', net.filterNetwork(REQBUF, { status: 500 }).map((e) => e.reqId).join() === 'r4', '');
+    check('method filter is case-insensitive', net.filterNetwork(REQBUF, { method: 'post' }).map((e) => e.reqId).join() === 'r3', '');
+    check('xhr:true drops images and fonts',
+      net.filterNetwork(REQBUF, { xhr: true }).every((e) => e.type !== 'Image' && e.type !== 'Font'),
+      JSON.stringify(net.filterNetwork(REQBUF, { xhr: true }).map((e) => e.type)));
+    check('filters compose', net.filterNetwork(REQBUF, { filter: 'api', xhr: true }).map((e) => e.reqId).join() === 'r2,r3,r4,r6', '');
+    check('filters on an empty buffer do not throw', Array.isArray(net.filterNetwork([], { xhr: true })), '');
+    check('findNetwork returns the recorded entry', net.findNetwork(7, 'r2') === REQBUF[1], '');
+    check('findNetwork on an unknown tab is null', net.findNetwork(99, 'r1') === null, '');
+    check('findNetwork on an unknown id is null', net.findNetwork(7, 'nope') === null, '');
+
+    const har = net.buildHar(7, REQBUF);
+    check('HAR declares 1.2 and names its creator', har.log.version === '1.2' && /Yuki/.test(har.log.creator.name), JSON.stringify(har.log.creator));
+    const entries = har.log.entries;
+    check('HAR keeps finished + failed requests only', entries.length === REQBUF.filter((e) => e.status != null || e.failed).length, String(entries.length));
+    check('HAR entry shape matches the spec', entries.every((e) =>
+      e.startedDateTime && typeof e.time === 'number' && e.request && e.request.url && e.request.method &&
+      typeof e.response.status === 'number' && e.response.content && e.timings && typeof e.timings.wait === 'number'),
+      JSON.stringify(entries[0] && entries[0].timings));
+    const slow = entries.find((e) => e.request.url.includes('/api/slow'));
+    check('HAR carries a real duration', slow && slow.time === 321, JSON.stringify(slow && slow.time));
+    check('HAR flags what it cannot know instead of inventing it',
+      /Bodies are omitted/.test(har.log.comment) && entries.every((e) => e.timings.dns === -1 && e.response.bodySize === -1), har.log.comment);
+    check('HAR keeps the CDP requestId under _yuki', entries.every((e) => e._yuki && e._yuki.requestId), JSON.stringify(entries[0] && entries[0]._yuki));
+    check('HAR records the failure reason', entries.some((e) => e._yuki.failed && /ERR_ABORTED/.test(e._yuki.errorText || '')), '');
+    check('HAR keeps the recorded headers', entries[0].request.headers.length === 1 && entries[0].response.headers[0].name === 'Content-Type', JSON.stringify(entries[0].response.headers));
+    check('HAR of an empty buffer is still a valid log', net.buildHar(7, []).log.entries.length === 0, '');
   }
 }
 
@@ -256,7 +450,7 @@ console.log('\naxSetValue — single select');
 
   console.log('\naxAutoFill (batch)');
   const fill = async (fields) => {
-    const expr = '(function(){\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' + JSON.stringify(fields) + ';\n' + AUTOFILL + '\n})()';
+    const expr = autofillExpr(fields);
     try { return { ok: true, value: await page.evaluate(expr) }; }
     catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   };

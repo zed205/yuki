@@ -121,9 +121,172 @@ console.log(x);</code></pre>
   <div id="hitOverlay" style="position:absolute;top:0;left:0;width:320px;height:150px;z-index:70;cursor:pointer" title="cookie banner"></div>
 </div>
 
+<!-- ---------- #19 hover fixtures ------------------------------------------
+     The button is display:none until the trigger is hovered, so hovering is a
+     *precondition* for the click — the same shape as a hover-only toolbar or
+     menu. The trigger is a real button so axTree is guaranteed to index it, and
+     the page records what actually received the trusted mouse event. -->
+<h2>Hover</h2>
+<div id="hoverCard" style="width:320px;height:110px;background:#e8e8f0;border:1px solid #99a;padding:8px">
+  <button id="hoverTrigger" style="width:260px;height:40px">Hover trigger</button>
+  <button id="hoverOnlyBtn" style="width:180px;height:40px">Hover-only button</button>
+</div>
+<!-- The hidden state lives in the stylesheet, NOT in an inline style attribute:
+     inline styles outrank any non-!important rule, so `style="display:none"` plus
+     a `:hover { display:inline-block }` rule can never reveal anything. The hover
+     worked (the card matched :hover, mouseover fired) while the fixture stayed
+     stubbornly hidden — probe-focus-shadow.js section 3 is the proof. The hidden state now sits in
+     a rule instead of the style attribute, so the specificity ladder is honest:
+     #hoverOnlyBtn (id: 1,0,0) loses to #hoverCard:hover #hoverOnlyBtn (2,1,0)
+     exactly when the pointer is on the card. -->
+<style>
+  #hoverOnlyBtn { display: none; }
+  #hoverCard:hover #hoverOnlyBtn { display: inline-block; }
+</style>
+
 <div class="status" id="status">ready</div>
 
+<!-- ---------- #11 shadow DOM / web-component fixtures ---------------------
+     The whole point is that every selector-based command used to stop at the
+     shadow boundary while the AX layer crossed it. The shadow content is
+     deliberately *not* reachable by document.querySelector, so a passing
+     deep query is real proof, not a light-DOM false positive.
+     - yuki-widget: open root with a labelled control, a button, and its own
+       prose (for text / waitFor{text} / readPage / axAutoFill by label).
+     - yuki-nested: a widget *inside* a widget, to prove the walk is recursive
+       and __shadowPath names the whole chain.
+     - yuki-closed: a closed root — opaque to page JS by design, so the only
+       honest outcome is "not found" with no crash.
+     - yuki-slot-host: slotted light-DOM content, to prove __inner() does not
+       double-count nodes that live in the document. -->
+<h2>Shadow DOM</h2>
+<yuki-widget id="shadowHost"></yuki-widget>
+<yuki-slot-host id="slotHost"><p id="slottedPara">Slotted unique text for dedupe</p></yuki-slot-host>
+<yuki-closed id="closedHost"></yuki-closed>
+
+<!-- ---------- #14 response-body fixtures (triggers only) ------------------
+     The JSON itself comes from serve.js (/api/ping, /api/big, /api/slow,
+     /api/status500, /api/blob). These are the in-page triggers. -->
+<h2>Network</h2>
+<button id="fetchPingBtn" style="width:200px;height:44px">Fetch ping API</button>
+
 <script>
+  // --- shadow DOM fixtures --------------------------------------------------
+  window.__shadowClicks = [];
+  class YukiWidget extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML =
+        '<style>:host{display:block;padding:6px;border:1px solid #ccc}</style>' +
+        '<div class="wrap">' +
+        '<p>Shadow prose for text reads</p>' +
+        '<label for="shadowInput">Shadow field</label>' +
+        '<input type="text" id="shadowInput" placeholder="Shadow name">' +
+        '<button id="shadowBtn">Shadow button</button>' +
+        '</div>';
+      // A second widget nested one level deeper.
+      const inner = document.createElement('yuki-nested');
+      root.querySelector('.wrap').appendChild(inner);
+      root.querySelector('#shadowBtn').addEventListener('click', function () {
+        window.__shadowClicks.push('shadowBtn');
+      });
+    }
+  }
+  class YukiNested extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML =
+        '<div><p>Nested shadow prose</p>' +
+        '<button id="nestedBtn">Nested button</button></div>';
+      root.querySelector('#nestedBtn').addEventListener('click', function () {
+        window.__shadowClicks.push('nestedBtn');
+      });
+    }
+  }
+  class YukiSlotHost extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<div class="shell">Shadow chrome text</div><slot></slot>';
+    }
+  }
+  class YukiClosed extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      // mode:'closed' => el.shadowRoot is null for everyone, and there is no
+      // probe for it. Fixture for the honest "not found", not a failure.
+      const root = this.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<input type="text" id="closedField" placeholder="closed">';
+    }
+  }
+  customElements.define('yuki-widget', YukiWidget);
+  customElements.define('yuki-nested', YukiNested);
+  customElements.define('yuki-slot-host', YukiSlotHost);
+  customElements.define('yuki-closed', YukiClosed);
+  // Shadow controls record focus/keys so fill / type / click can be asserted
+  // on *which element actually received* the action.
+  window.__shadowFocus = [];
+  document.addEventListener('focusin', function (e) {
+    // At the document level e.target is RETARGETED to the host, so this can only
+    // ever report "focus entered the component". It also never fires when focus
+    // moves BETWEEN two controls in the same root — no boundary is crossed, so
+    // Chrome dispatches nothing outside it. Naming the exact control needs a
+    // listener inside each root (below); composedPath()[0] is the real originator.
+    var path = e.composedPath ? e.composedPath() : [e.target];
+    var t = path[0] || e.target;
+    var root = t.getRootNode && t.getRootNode();
+    var host = root && root.host ? root.host.id : null;
+    if (host) window.__shadowFocus.push(host + ':' + (t.id || String(t.tagName || 'node').toLowerCase()));
+  }, true);
+  // One listener per open root: focus moving from one control to another inside
+  // the same component is only observable from within that component.
+  window.__observeShadowFocus = function () {
+    var out = [document], i = 0;
+    while (i < out.length) {
+      var r = out[i++], all;
+      try { all = r.querySelectorAll('*'); } catch (e) { continue; }
+      for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+          var sr = all[j].shadowRoot;
+          if (!sr.__yukiWatched) {
+            sr.__yukiWatched = true;
+            sr.addEventListener('focusin', function (e) {
+              var h = this.host || (e.currentTarget && e.currentTarget.host);
+              var hid = h ? h.id : '?';
+              window.__shadowFocus.push(hid + ':' + (e.target.id || String(e.target.tagName || 'node').toLowerCase()));
+            });
+          }
+          out.push(sr);
+        }
+      }
+    }
+  };
+  window.__observeShadowFocus();
+
+  // --- network fixtures: in-page triggers, served by serve.js ---------------
+  window.__fetchCount = 0;
+  window.fetchJson = function (path) {
+    window.__fetchCount++;
+    return fetch(path).then(function (r) { return r.json(); });
+  };
+  document.getElementById('fetchPingBtn').addEventListener('click', function () {
+    window.fetchJson('/api/ping');
+  });
+  window.xhrSlow = function () {
+    return new Promise(function (resolve) {
+      var x = new XMLHttpRequest();
+      x.open('GET', '/api/slow');
+      x.onload = function () { resolve(JSON.parse(x.responseText)); };
+      x.send();
+    });
+  };
+
   // --- waitFor targets -----------------------------------------------------
   setTimeout(function () {
     var d = document.createElement('div');
@@ -191,6 +354,14 @@ console.log(x);</code></pre>
     var t = e.target;
     window.__targets.push(t.id || (t.tagName ? String(t.tagName).toLowerCase() : '?'));
   }, true);
+
+  // --- hover fixtures ------------------------------------------------------
+  // Records every trusted pointer event on the hover targets, so a pass proves
+  // the pointer actually landed on the trigger (not that hover was "sent").
+  window.__hoverClicks = [];
+  window.__hovers = [];
+  document.getElementById('hoverTrigger').addEventListener('mouseover', function () { window.__hovers.push('trigger:over'); });
+  document.getElementById('hoverOnlyBtn').addEventListener('click', function () { window.__hoverClicks.push('hoverOnlyBtn'); });
 </script>
 </body>
 </html>

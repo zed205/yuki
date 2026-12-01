@@ -28,6 +28,9 @@ const HIT = helperSource('AX_HIT_TEST_HELPER');
 const SETV = helperSource('AX_SET_VALUE_HELPER');
 const PICKOPT = helperSource('AX_SELECT_OPTION_HELPER');
 const AUTOFILL = helperSource('AX_AUTOFILL_BODY');
+// AX_AUTOFILL_BODY leans on the deep-query primitives (__q/__qa/__id) exactly as
+// axAutoFillCmd does, so the preflight has to splice them in the same way.
+const DEEP = helperSource('DEEP_QUERY_BODY');
 // FILE_INPUT_PROBE / FILE_READBACK are also template literals.
 const PROBE = helperSource('FILE_INPUT_PROBE');
 const READBACK = helperSource('FILE_READBACK');
@@ -42,7 +45,9 @@ function decl(name) {
 }
 const cap = new Function([
   'AX_ACTIONABLE_ROLES', 'AX_SETTABLE_ROLES', 'truncate', 'axNodeProperty', 'axBoolProperty',
-  'axNodeActionable', 'axNodeValueSettable', 'captureAxTree',
+  'axNodeActionable', 'axNodeValueSettable',
+  'AX_NOISE_ROLES', 'AX_TREE_DEFAULT_LIMIT', 'axIsNoiseRole', 'axLineBrief',
+  'axNodeMatchesFilter', 'axUsefulSets', 'captureAxTree',
 ].map(decl).join('\n') + '\nlet axSeq = 0;\nreturn captureAxTree;')();
 
 const tmpDir = 'C:\\Users\\Jordan\\tmp';
@@ -179,7 +184,7 @@ function check(name, cond, detail) {
 
   // ---- autofill ----------------------------------------------------------
   console.log('\nautofill (page-side, real fixture)');
-  const expr = '(function(){\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' + JSON.stringify([
+  const expr = '(function(){\n' + DEEP + '\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' + JSON.stringify([
     { selector: null, label: 'Full name', name: null, value: 'Jordan', optional: false },
     { selector: null, label: 'Favourite fruit', name: null, value: 'Banana', optional: false },
     { selector: null, label: 'Notify', name: null, value: '1', optional: false },
@@ -193,6 +198,13 @@ function check(name, cond, detail) {
   const af = await page.evaluate(expr);
   console.log('  fields: ' + af.fields.map((f) => (f.ok ? 'ok' : 'FAILED') + ' ' + f.field).join(' | '));
   check('autofill filled the five findable fields', af.fields.filter((f) => f.ok).length === 5, JSON.stringify(af.fields.map((f) => f.field + ':' + f.ok)));
+  // #11: the same call must now reach a control that only exists inside a shadow root.
+  const afShadow = await page.evaluate('(function(){\n' + DEEP + '\nvar SET_VALUE = ' + SETV + ';\nvar FIELDS = ' +
+    JSON.stringify([{ selector: null, label: 'Shadow field', name: null, value: 'deep', optional: false }]) +
+    ';\n' + AUTOFILL + '\n})()');
+  const shadowField = (afShadow.fields || [])[0] || {};
+  check('autofill reaches a label inside a shadow root', shadowField.ok === true && shadowField.readback && shadowField.readback.value === 'deep', JSON.stringify(shadowField));
+  check('and reports which component it landed in', typeof shadowField.shadow === 'string' && /yuki-widget/.test(shadowField.shadow), JSON.stringify(shadowField.shadow));
   const byF = (n) => af.fields.find((f) => f.field === n) || {};
   check('placeholder lookup resolves', byF('City').ok === true && byF('City').readback.value === 'Oslo', JSON.stringify(byF('City')));
   check('select readback reports the option', byF('Favourite fruit').readback.selected.join() === 'Banana', JSON.stringify(byF('Favourite fruit').readback));

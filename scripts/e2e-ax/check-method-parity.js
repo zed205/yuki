@@ -54,7 +54,8 @@ else ok('every enum name is implemented by the extension');
 // else may legitimately fall back to JSON. axScreenshot is excluded because it
 // returns raw base64 ahead of the switch (agent.ts wraps it as an image).
 const EXPECT_FORMATTED = ['axUploadFiles', 'axFileChooser', 'axAutoFill', 'axSelectOption', 'axSetValue', 'axClick',
-  'axTree', 'dialogList', 'handleDialog', 'waitFor', 'nameSession', 'setViewport', 'readPage'];
+  'axTree', 'dialogList', 'handleDialog', 'waitFor', 'nameSession', 'setViewport', 'readPage',
+  'network', 'pageStructure', 'visibleElements'];
 const unformatted = EXPECT_FORMATTED.filter((n) => !fmt.has(n));
 if (unformatted.length) bad('expected formatter cases missing: ' + unformatted.join(', '));
 else ok('every rich action has a formatter case');
@@ -69,6 +70,14 @@ for (const n of ['axUploadFiles', 'axFileChooser', 'axAutoFill', 'axSelectOption
   if (parts.length === 3) ok(`${n} wired end-to-end (${parts.join(' + ')})`);
   else bad(`${n} only wired in: ${parts.join(', ') || 'nothing'}`);
 }
+
+// PROTOCOL.md is the contract the extension is written against; a name the model
+// can call that the protocol never mentions is documentation drift waiting to
+// bite whoever edits background.js next.
+const proto = read('extension/PROTOCOL.md');
+const undocumented = enums.filter((n) => !new RegExp('`' + n + '`').test(proto));
+if (undocumented.length) bad('in the enum but absent from PROTOCOL.md: ' + undocumented.join(', '));
+else ok('every enum name is documented in PROTOCOL.md');
 
 console.log(`\n${fail ? fail + ' FAILED' : 'OK'}`);
 process.exit(fail ? 1 : 0);

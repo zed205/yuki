@@ -675,6 +675,354 @@ function inkRatio(img, y0, y1) {
     }
 
 
+    // ------------------------------------------------- axTree filters (#20/#21)
+    // The tree is a *view* of the page: the point of the filters is that nothing
+    // is printed or indexed that the filter did not ask for, and that the counts
+    // in the header match the lines on the page.
+    console.log('\naxTree filters + truncation (#20 / #21)');
+    const treeFull = await cmd('axTree', { tabId });
+    const idxLinesOf = (t) => String(t.tree || '').split('\n').filter((l) => /idx=\d+/.test(l));
+    const idxSetOf = (t) => new Set(idxLinesOf(t).map((l) => Number(/idx=(\d+)/.exec(l)[1])));
+    check('axTree default indexes something', treeFull.indexed > 0 && treeFull.meta.total > treeFull.meta.shown,
+      JSON.stringify({ indexed: treeFull.indexed, total: treeFull.meta.total, shown: treeFull.meta.shown }));
+    check('axTree counts what it pruned instead of losing it',
+      treeFull.meta.dropped.noise > 0 && treeFull.meta.total >= treeFull.meta.shown + treeFull.meta.dropped.noise,
+      JSON.stringify(treeFull.meta.dropped));
+
+    const treeRoleBtn = await cmd('axTree', { tabId, role: 'button' });
+    const btnIdx = idxLinesOf(treeRoleBtn);
+    check('role filter prints only that role', btnIdx.length > 0 && btnIdx.every((l) => /- button /.test(l)),
+      btnIdx.map((l) => l.trim()).join(' | '));
+    check('role filter keeps the buttons it matched', /button "Free button"/.test(treeRoleBtn.tree) && /button "Choose a file"/.test(treeRoleBtn.tree), '');
+    check('role filter drops other controls', !/combobox "Favourite fruit"/.test(treeRoleBtn.tree) && !/textbox "Full name"/.test(treeRoleBtn.tree), '');
+    check('role filter indexes exactly the printed lines', treeRoleBtn.indexed === btnIdx.length && treeRoleBtn.meta.indexed === btnIdx.length,
+      JSON.stringify({ indexed: treeRoleBtn.indexed, printed: btnIdx.length }));
+    check('role filter scanned the whole tree to find them', treeRoleBtn.meta.total >= treeFull.meta.total,
+      JSON.stringify({ filteredScan: treeRoleBtn.meta.total, fullScan: treeFull.meta.total }));
+
+    const treeNamed = await cmd('axTree', { tabId, name: 'CHOOSE A FILE' });
+    check('name filter matches the accessible name, case-insensitively',
+      /button "Choose a file"/.test(treeNamed.tree) && idxLinesOf(treeNamed).length >= 1,
+      treeNamed.tree.split('\n').filter((l) => /Choose/.test(l)).join(' | '));
+    check('a name filter still indexes only what it printed', treeNamed.indexed === idxLinesOf(treeNamed).length,
+      JSON.stringify({ indexed: treeNamed.indexed }));
+    const treeNope = await cmd('axTree', { tabId, name: 'definitely-not-on-this-page' });
+    check('a name filter that matches nothing says so without inventing lines',
+      idxLinesOf(treeNope).length === 0 && treeNope.indexed === 0 && /filtered|scanned|0/.test(String(treeNope.tree) + JSON.stringify(treeNope.meta)),
+      JSON.stringify({ meta: treeNope.meta }));
+
+    const treeIO = await cmd('axTree', { tabId, interestingOnly: true });
+    check('interestingOnly is smaller than the default view', treeIO.meta.shown < treeFull.meta.shown,
+      JSON.stringify({ io: treeIO.meta.shown, full: treeFull.meta.shown }));
+    check('interestingOnly still indexes every actionable node', treeIO.indexed === treeFull.indexed,
+      JSON.stringify({ io: treeIO.indexed, full: treeFull.indexed }));
+    // The point of keeping ancestors is orientation: a bare list of controls does
+    // not say which section they live in. Assert a structural line sits ABOVE the
+    // first indexed line (the old regex demanded "main " with a trailing space,
+    // which the tree never prints, so a correct tree failed).
+    const ioLines = String(treeIO.tree).split('\n');
+    const ioFirstIdx = ioLines.findIndex((l) => /idx=\d+/.test(l));
+    const ioAncestry = ioLines.slice(0, Math.max(0, ioFirstIdx)).join('\n');
+    check('interestingOnly keeps the ancestry that shows where a control lives',
+      ioFirstIdx > 0 && /\b(main|article|form|navigation|list)\b|[\u2026\u22EE]/.test(ioAncestry),
+      ioLines.slice(0, 6).join(' | '));
+
+    const treeShallow = await cmd('axTree', { tabId, maxDepth: 1 });
+    check('maxDepth prunes deeper levels and says how many',
+      treeShallow.meta.dropped.depth > 0 && idxLinesOf(treeShallow).length === 0,
+      JSON.stringify(treeShallow.meta.dropped));
+    const treeVerbose = await cmd('axTree', { tabId, verbose: true });
+    check('verbose shows the scaffolding the default prunes', treeVerbose.meta.shown > treeFull.meta.shown,
+      JSON.stringify({ verbose: treeVerbose.meta.shown, def: treeFull.meta.shown }));
+
+    // The gap #21 bug in one assertion: a cut tree must never advertise an index
+    // whose line was thrown away.
+    // A tiny limit is honest but useless — the cut can land entirely on the header
+    // and ancestry lines, printing no indices at all (that silently passed here
+    // once, as `0 === 0`, and then handed an undefined index to axClick). So
+    // assert that case explicitly, then pick a limit that is guaranteed to
+    // contain at least one real index.
+    const treeTiny = await cmd('axTree', { tabId, limit: 4 });
+    check('a cut before any control prints nothing and indexes nothing',
+      idxLinesOf(treeTiny).length === 0 && treeTiny.indexed === 0 && treeTiny.meta.truncated === true,
+      JSON.stringify({ shown: treeTiny.meta.shown, indexed: treeTiny.indexed, truncated: treeTiny.meta.truncated }));
+
+    const fullLines = String(treeFull.tree).split('\n');
+    const firstIdxLine = fullLines.findIndex((l) => /idx=\d+/.test(l));
+    const cutLimit = firstIdxLine > 0 ? firstIdxLine + 1 : 20;
+    const treeCut = await cmd('axTree', { tabId, limit: cutLimit });
+    const cutIdx = idxSetOf(treeCut);
+    check('a line limit truncates and admits it', treeCut.meta.truncated === true && treeCut.meta.shown <= cutLimit + 1,
+      JSON.stringify({ shown: treeCut.meta.shown, truncated: treeCut.meta.truncated, cutLimit }));
+    check('the cut still contains at least one index (no vacuous pass)', cutIdx.size > 0,
+      JSON.stringify({ printed: cutIdx.size, cutLimit }));
+    check('truncated tree indexes nothing it did not print',
+      cutIdx.size === treeCut.indexed && cutIdx.size <= treeCut.meta.shown,
+      JSON.stringify({ printed: cutIdx.size, indexed: treeCut.indexed }));
+    check('truncated tree explains the cut and the way out',
+      new RegExp('cut at the ' + cutLimit + '-line limit|past the cut', 'i').test(String(treeCut.tree)),
+      String(treeCut.tree).split('\n').slice(-2).join(' | '));
+    const firstCut = [...cutIdx][0];
+    check('the truncated tree yields a usable index', Number.isInteger(firstCut), String(firstCut));
+    // Prove the cut index resolves to a real node through the same axTarget path
+    // every other AX action uses — but with hover, NOT axClick. Clicking the
+    // lowest index of a tiny cut hits a top-of-page link, which navigated the tab
+    // off features.html and made every section after this one run against the
+    // wrong page (raised:0, shadowRoots:0, "#shadowBtn not found").
+    const hovCut = await cmd('hover', { tabId, elementIndex: firstCut });
+    check('an index from a truncated tree still resolves to a real node',
+      hovCut.hovered === true && typeof hovCut.x === 'number', JSON.stringify(hovCut));
+    await cmd('hover', { tabId, x: 5, y: 5 });
+    check('the suite is still on the fixture page',
+      /features\.html/.test(String((await cmd('eval', { tabId, script: 'location.href' })).value || '')),
+      'a check navigated the tab away - later sections would be meaningless');
+    const cutBad = await tryCmd('axClick', { tabId, elementIndex: Math.max(...cutIdx) + 1 });
+    check('an index past the cut does not exist (and says to re-run)',
+      cutBad.ok === false && /index|axTree/i.test(cutBad.error || ''), cutBad.error);
+    const cutRaise = await cmd('axTree', { tabId, limit: 4000 });
+    check('raising limit reaches further into the page', cutRaise.indexed > treeCut.indexed,
+      JSON.stringify({ raised: cutRaise.indexed, cut: treeCut.indexed }));
+    const badLimit = await tryCmd('axTree', { tabId, limit: 0 });
+    check('a nonsense limit is refused with guidance', badLimit.ok === false && /positive integer/i.test(badLimit.error || ''), badLimit.error);
+
+    // ------------------------------------------------------------- hover (#19)
+    // Hover is routinely a precondition, not the goal: menus, tooltips and
+    // hover-only toolbars do not exist in the AX tree until the pointer is on
+    // their trigger. hover{elementIndex} has to reach the same nodes axClick does.
+    console.log('\nhover by elementIndex (#19)');
+    const hoverState = async () => {
+      const r = await cmd('eval', {
+        tabId,
+        script: 'JSON.stringify((function(){var b=document.getElementById("hoverOnlyBtn");return {display:getComputedStyle(b).display, clicks:(window.__hoverClicks||[])};})())',
+      });
+      return JSON.parse(String(r.value || '{}'));
+    };
+    const hvBefore = await hoverState();
+    check('the hover-only button does not exist yet (display:none)', hvBefore.display === 'none', JSON.stringify(hvBefore));
+    const treeHov = await cmd('axTree', { tabId, role: 'button' });
+    const cardLine = String(treeHov.tree).split('\n').find((l) => /Hover trigger/.test(l) && /idx=\d+/.test(l));
+    const idxCard = cardLine ? Number(/idx=(\d+)/.exec(cardLine)[1]) : null;
+    check('axTree has an index for the hover trigger', idxCard != null, cardLine || String(treeHov.tree).split('\n').filter((l) => /Hover/.test(l)).join(' | '));
+    if (idxCard != null) {
+      const hov = await cmd('hover', { tabId, elementIndex: idxCard });
+      check('hover{elementIndex} moves the pointer', hov.hovered === true && typeof hov.x === 'number' && typeof hov.y === 'number', JSON.stringify(hov));
+      check('hover names the AX node it measured', /AX element #\d+/.test(hov.element || '') && hov.elementIndex === idxCard, JSON.stringify(hov));
+      const hvAfter = await hoverState();
+      check('the hover revealed a control that was not there before', hvAfter.display !== 'none', JSON.stringify(hvAfter));
+      // Only now can the button be found by the AX layer at all.
+      const treeAfter = await cmd('axTree', { tabId });
+      const hoverBtnLine = String(treeAfter.tree).split('\n').find((l) => /Hover-only button/.test(l) && /idx=\d+/.test(l));
+      check('the hover-gated button is now actionable', !!hoverBtnLine, hoverBtnLine || 'not indexed after hover');
+      if (hoverBtnLine) {
+        const idxHoverBtn = Number(/idx=(\d+)/.exec(hoverBtnLine)[1]);
+        const cHover = await cmd('axClick', { tabId, elementIndex: idxHoverBtn });
+        const hvClicks = await hoverState();
+        check('clicking the hover-revealed button works', cHover.clicked === true && hvClicks.clicks.includes('hoverOnlyBtn'), JSON.stringify(hvClicks));
+      }
+      // hover{selector} still works, and a selector inside the same stage is fine.
+      const hovSel = await cmd('hover', { tabId, selector: '#hoverCard' });
+      check('hover{selector} still works', hovSel.hovered === true, JSON.stringify(hovSel));
+    }
+    const hovBad = await tryCmd('hover', { tabId });
+    check('hover with nothing to aim at lists what it accepts',
+      hovBad.ok === false && /elementIndex.*selector.*x,y/s.test(hovBad.error || ''), hovBad.error);
+    // Leave the page in its unhovered state for the sections that follow.
+    await cmd('hover', { tabId, x: 5, y: 5 });
+    check('moving the pointer away re-hides the hover-only control', (await hoverState()).display === 'none', '');
+
+    // --------------------------------------------------------- shadow DOM (#11)
+    // Every selector below is unreachable from document.querySelector, so a pass
+    // is proof the command pierced the boundary rather than found a light-DOM
+    // twin. The fixtures' own click/focus loggers say which element actually got
+    // the trusted event.
+    console.log('\nshadow DOM / web components (#11)');
+    const shadowLog = async (name) => {
+      const r = await cmd('eval', { tabId, script: 'JSON.stringify(window.' + name + '||[])' });
+      return JSON.parse(String(r.value || '[]'));
+    };
+    const shadowVal = async () => {
+      const r = await cmd('eval', {
+        tabId,
+        script: 'JSON.stringify((function(){var s=document.getElementById("shadowHost").shadowRoot;var i=s.getElementById("shadowInput");return {v:i.value, ph:i.placeholder};})())',
+      });
+      return JSON.parse(String(r.value || '{}'));
+    };
+    check('the shadow control really is unreachable from the document',
+      await cmd('eval', { tabId, script: 'document.querySelector("#shadowInput")' }).then((r) => r.value === null), '');
+
+    const ps = await cmd('pageStructure', { tabId });
+    check('pageStructure reveals the web components on the page',
+      ps.shadowRoots >= 3 && (ps.customElements || []).includes('yuki-widget') && (ps.customElements || []).includes('yuki-nested'),
+      JSON.stringify({ shadowRoots: ps.shadowRoots, customElements: ps.customElements }));
+
+    const ve = await cmd('visibleElements', { tabId });
+    const veShadow = (ve.elements || []).filter((e) => e.shadow);
+    check('visibleElements reaches inside open shadow roots',
+      veShadow.some((e) => e.text === 'Shadow button' && /yuki-widget/.test(e.shadow)),
+      JSON.stringify(veShadow.map((e) => e.tag + ':' + e.text).slice(0, 6)));
+    check('visibleElements names the component each element came from',
+      veShadow.every((e) => /<yuki-/.test(e.shadow)), JSON.stringify(veShadow.map((e) => e.shadow)));
+    check('visibleElements keeps light-DOM rows unmarked',
+      (ve.elements || []).some((e) => e.text === 'Free button' && !e.shadow), '');
+
+    const txt = await cmd('text', { tabId });
+    check('text includes shadow prose', /Shadow prose for text reads/.test(txt.text || ''), (txt.text || '').length + ' chars');
+    check('text includes nested-root prose too', /Nested shadow prose/.test(txt.text || ''), '');
+    check('text does not double-count slotted light-DOM text',
+      (String(txt.text || '').match(/Slotted unique text for dedupe/g) || []).length === 1,
+      JSON.stringify((String(txt.text || '').match(/Slotted unique text for dedupe/g) || []).length));
+
+    const rdDeep = await cmd('readPage', { tabId, selector: 'body' });
+    check('readPage inlines shadow content (cloneNode alone drops it)',
+      /Shadow prose for text reads/.test(rdDeep.markdown || '') && rdDeep.shadowRoots >= 3,
+      JSON.stringify({ shadowRoots: rdDeep.shadowRoots, has: /Shadow prose/.test(rdDeep.markdown || '') }));
+
+    const htmlDeep = await cmd('html', { tabId, selector: '#shadowBtn' });
+    check('html{selector} resolves inside a shadow root', /Shadow button/.test(htmlDeep.html || ''), JSON.stringify(htmlDeep).slice(0, 120));
+    check('html says which component the fragment came from', /yuki-widget/.test(htmlDeep.shadow || ''), JSON.stringify(htmlDeep.shadow));
+
+    const wShEl = await tryCmd('waitFor', { tabId, condition: 'element', selector: '#shadowInput', timeoutMs: 1500 });
+    check('waitFor{element} finds a control inside a shadow root', wShEl.ok === true, JSON.stringify(wShEl.result || wShEl.error));
+    check('...and names the component it found it in', /yuki-widget/.test((wShEl.result && wShEl.result.shadow) || ''), JSON.stringify(wShEl.result));
+    const wShTxt = await tryCmd('waitFor', { tabId, condition: 'text', text: 'nested shadow prose', timeoutMs: 1500 });
+    check('waitFor{text} reads across the shadow boundary', wShTxt.ok === true, JSON.stringify(wShTxt.result || wShTxt.error));
+
+    const stSh = await tryCmd('scrollTo', { tabId, selector: '#nestedBtn' });
+    check('scrollTo reaches an element two shadow roots deep', stSh.ok === true, JSON.stringify(stSh.result || stSh.error));
+
+    const clickBefore = await shadowLog('__shadowClicks');
+    const cSh = await cmd('click', { tabId, selector: '#shadowBtn' });
+    const clickAfter = await shadowLog('__shadowClicks');
+    check('click{selector} lands on a button inside a shadow root',
+      cSh.clicked === true && clickAfter.length === clickBefore.length + 1 && clickAfter[clickAfter.length - 1] === 'shadowBtn',
+      JSON.stringify({ before: clickBefore, after: clickAfter }));
+
+    const fSh = await cmd('fill', { tabId, selector: '#shadowInput', value: 'Deep fill' });
+    const shVal = await shadowVal();
+    check('fill{selector} writes into a shadow-root input', fSh.filled === true && shVal.v === 'Deep fill', JSON.stringify({ r: fSh, v: shVal }));
+    const focusSh = await shadowLog('__shadowFocus');
+    check('and focused that exact shadow control', focusSh.some((f) => /shadowHost:shadowInput/.test(f)), JSON.stringify(focusSh.slice(-3)));
+    await cmd('type', { tabId, selector: '#shadowInput', text: '!' });
+    check('type{selector} keeps typing into the same shadow control', (await shadowVal()).v === 'Deep fill!', JSON.stringify(await shadowVal()));
+
+    const afSh = await cmd('axAutoFill', { tabId, fields: [{ label: 'Shadow field', value: 'By label' }] });
+    check('axAutoFill resolves a <label for> scoped to a shadow root',
+      afSh.filled === 1 && afSh.fields[0].readback.value === 'By label', JSON.stringify(afSh.fields[0]));
+    check('axAutoFill reports which component it landed in', /yuki-widget/.test(afSh.fields[0].shadow || ''), JSON.stringify(afSh.fields[0].shadow));
+
+    // The AX path into a shadow root. fill/type above resolve through the deep
+    // query; axType/axSetValue resolve through an axTree index and focus via
+    // AX_FOCUS_HELPER, which verified with document.activeElement === el. For a
+    // shadow element activeElement is retargeted to the HOST, so that check was
+    // always false and axFocus threw "Could not focus accessibility element" on
+    // a focus that had actually worked. Without this check the bug was invisible
+    // to the live suite: only the offline gate called the helper directly.
+    const treeSh = await cmd('axTree', { tabId, role: 'textbox' });
+    // Accessible name comes from the label inside the root ("Shadow field");
+    // fall back to any indexed textbox line mentioning the component, so a
+    // Chrome naming change shows up as a clear detail rather than a mystery.
+    const shLines = String(treeSh.tree).split('\n').filter((l) => /idx=\d+/.test(l) && /Shadow/i.test(l));
+    const shLine = shLines.find((l) => /Shadow field/i.test(l)) || shLines[0];
+    const idxShadowInput = shLine ? Number(/idx=(\d+)/.exec(shLine)[1]) : null;
+    check('axTree indexes the control inside the shadow root', idxShadowInput != null,
+      shLine || 'no indexed textbox matched /Shadow/ — ' + String(treeSh.tree).split('\n').filter((l) => /idx=\d+/.test(l)).slice(0, 8).join(' | '));
+    if (idxShadowInput != null) {
+      const tSh = await tryCmd('axType', { tabId, elementIndex: idxShadowInput, text: 'AX' });
+      const vSh = await shadowVal();
+      check('axType by elementIndex reaches the shadow control (focus verified correctly)',
+        tSh.ok === true && /AX/.test(vSh.v || ''), JSON.stringify({ r: tSh.result || tSh.error, v: vSh.v }));
+      const sSh = await tryCmd('axSetValue', { tabId, elementIndex: idxShadowInput, value: 'AX path' });
+      const vSh2 = await shadowVal();
+      check('axSetValue by elementIndex writes the shadow control',
+        sSh.ok === true && vSh2.v === 'AX path', JSON.stringify({ r: sSh.result || sSh.error, v: vSh2.v }));
+    }
+
+    const hovSh = await tryCmd('hover', { tabId, selector: '#nestedBtn' });
+    check('hover{selector} pierces too', hovSh.ok === true, JSON.stringify(hovSh.result || hovSh.error));
+
+    // A closed root is opaque to page JS by design; the only honest answer is
+    // "not found", with no crash and no invented diagnosis.
+    const closed = await tryCmd('click', { tabId, selector: '#closedField' });
+    check('a closed shadow root reports an honest not-found',
+      closed.ok === false && /not found/i.test(closed.error || ''), closed.error);
+    const closedRead = await tryCmd('html', { tabId, selector: '#closedField' });
+    check('and reads report the same, not a guess', closedRead.ok === false && /not found/i.test(closedRead.error || ''), closedRead.error);
+
+    // ----------------------------------------- response bodies + HAR (#14)
+    // The most valuable thing an extension attached to a signed-in browser can
+    // do: read the JSON the page itself already fetched, in that session.
+    console.log('\nnetwork response bodies + HAR (#14)');
+    await cmd('network', { tabId, clear: true });
+    const cleared = await cmd('network', { tabId });
+    check('clear empties the buffer and explains when capture starts',
+      cleared.requests.length === 0 && /while the debugger is attached|navigate/i.test(cleared.note || ''), JSON.stringify(cleared.note));
+    await cmd('reload', { tabId });
+    await cmd('waitFor', { tabId, condition: 'load', timeoutMs: 8000 });
+    await cmd('eval', { tabId, script: 'window.fetchJson("/api/ping"); window.fetchJson("/api/big"); "fired"' });
+    await cmd('waitFor', { tabId, condition: 'networkIdle', timeoutMs: 8000, idleMs: 400 });
+    const nl = await cmd('network', { tabId, filter: '/api/', xhr: true });
+    check('list captures the requests the page made', nl.requests.length >= 2, JSON.stringify(nl.requests.map((r) => r.url)));
+    check('every row carries a handle + a request id', nl.requests.every((r) => r.n >= 1 && r.id), JSON.stringify(nl.requests[0]));
+    check('rows carry method/status/type/size/duration',
+      nl.requests.every((r) => r.method === 'GET' && r.status === 200 && r.type && typeof r.ms === 'number' && typeof r.size === 'number'),
+      JSON.stringify(nl.requests[0]));
+    check('rows say whether a body can be read at all', nl.requests.every((r) => r.bodyAvailable === true), '');
+    const pingRow = nl.requests.find((r) => /\/api\/ping/.test(r.url));
+    check('the filter reports matched vs scanned when they differ',
+      nl.matched != null && nl.scanned != null && nl.matched <= nl.scanned, JSON.stringify({ matched: nl.matched, scanned: nl.scanned }));
+
+    const body = await cmd('network', { tabId, bodyOf: pingRow.id });
+    check('bodyOf returns the recorded JSON', /"answer":42/.test(body.body || '') && body.status === 200, JSON.stringify({ url: body.url, len: (body.body || '').length }));
+    check('the body echoes the request it resolved', body.requestId === pingRow.id && /application\/json/.test(body.mimeType || ''), JSON.stringify({ id: body.requestId, mime: body.mimeType }));
+    const byNum = await cmd('network', { tabId, filter: '/api/ping', bodyFor: 1 });
+    check('bodyFor numbers the filtered list', /"message":"pong"/.test(byNum.body || '') && byNum.resolvedFrom, JSON.stringify({ len: (byNum.body || '').length, from: byNum.resolvedFrom }));
+    const newest = await cmd('network', { tabId, filter: '/api/', bodyFor: -1 });
+    check('a negative bodyFor counts from the newest match', newest.body && newest.url, JSON.stringify({ url: newest.url }));
+
+    const bigBody = await cmd('network', { tabId, filter: '/api/big', bodyFor: 1, maxChars: 300 });
+    check('a long body is cut, and says where the cut is',
+      bigBody.truncated === true && bigBody.totalChars > 300 && (bigBody.body || '').length === 300,
+      JSON.stringify({ chars: (bigBody.body || '').length, total: bigBody.totalChars }));
+
+    await cmd('eval', { tabId, script: 'fetch("/api/status500").then(function(r){return r.json();}).then(function(j){window.__s500=j.ok;}); "fired"' });
+    await cmd('waitFor', { tabId, condition: 'networkIdle', timeoutMs: 6000, idleMs: 300 });
+    const s500 = await cmd('network', { tabId, status: 500 });
+    check('status filter isolates the failing request', s500.requests.length === 1 && s500.requests[0].status === 500, JSON.stringify(s500.requests));
+    const errBody = await cmd('network', { tabId, bodyOf: s500.requests[0].id });
+    check('an error response still has a readable body', /"error":"boom"/.test(errBody.body || ''), JSON.stringify(errBody.body));
+
+    await cmd('eval', { tabId, script: 'fetch("/api/ping",{method:"POST"}); "fired"' });
+    await cmd('waitFor', { tabId, condition: 'networkIdle', timeoutMs: 6000, idleMs: 300 });
+    const posts = await cmd('network', { tabId, method: 'POST' });
+    check('method filter works', posts.requests.length >= 1 && posts.requests.every((r) => r.method === 'POST'), JSON.stringify(posts.requests.map((r) => r.url)));
+
+    const har = await cmd('network', { tabId, har: true, filter: '/api/' });
+    check('har:true returns a HAR 1.2 log', har.har && har.har.log.version === '1.2' && har.entries >= 2, JSON.stringify({ entries: har.entries }));
+    check('HAR entries are shaped like HAR', har.har.log.entries.every((e) => e.startedDateTime && e.request.url && typeof e.response.status === 'number' && e.timings), '');
+    check('HAR states plainly that bodies are not in it', /Bodies are omitted/.test(har.har.log.comment || ''), har.har.log.comment);
+
+    const badBody = await tryCmd('network', { tabId, bodyOf: 'no-such-request-id' });
+    check('a body for an unknown id points at the list command',
+      badBody.ok === false && /network\{/.test(badBody.error || ''), badBody.error);
+    const oobBody = await tryCmd('network', { tabId, filter: '/api/ping', bodyFor: 99 });
+    check('an out-of-range bodyFor explains the numbering',
+      oobBody.ok === false && /1-based/.test(oobBody.error || ''), oobBody.error);
+    // A streamed/blob body is the one thing Chrome's body cache genuinely does
+    // not keep. The honest outcome is a refusal that says why and names the
+    // workaround — never a silently empty "success".
+    await cmd('eval', { tabId, script: 'fetch("/api/blob"); "fired"' });
+    await cmd('waitFor', { tabId, condition: 'networkIdle', timeoutMs: 6000, idleMs: 300 });
+    const blobList = await cmd('network', { tabId, filter: '/api/blob' });
+    check('the streamed request is still recorded', blobList.requests.length === 1, JSON.stringify(blobList.requests));
+    if (blobList.requests.length) {
+      const bb = await tryCmd('network', { tabId, bodyOf: blobList.requests[0].id });
+      check('a streamed body is returned or refused with a fix, never blanked',
+        // tryCmd wraps: the payload is under .result, so `bb.body` was always
+        // undefined and this failed on a response that came back fine.
+        bb.ok === true ? !!(bb.result && bb.result.body) : /re-navigate|fetch\(|cache/i.test(bb.error || ''),
+        JSON.stringify(bb).slice(0, 220));
+    }
+
     // ------------------------------------------------------------- session
     console.log('\nnameSession / tab groups');
     const s1 = await cmd('nameSession', { name: 'Yuki E2E' });

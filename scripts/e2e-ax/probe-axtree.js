@@ -30,7 +30,8 @@ function decl(name) {
 }
 
 const names = ['AX_ACTIONABLE_ROLES', 'AX_SETTABLE_ROLES', 'truncate', 'axNodeProperty', 'axBoolProperty',
-  'axNodeActionable', 'axNodeValueSettable', 'captureAxTree'];
+  'axNodeActionable', 'axNodeValueSettable', 'AX_NOISE_ROLES', 'AX_TREE_DEFAULT_LIMIT', 'axIsNoiseRole',
+  'axLineBrief', 'axNodeMatchesFilter', 'axUsefulSets', 'captureAxTree'];
 let bundle = names.map((n) => decl(n)).join('\n');
 bundle += '\nlet axSeq = 0;\nglobalThis.__cap = captureAxTree;';
 
