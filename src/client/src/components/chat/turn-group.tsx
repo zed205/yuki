@@ -114,20 +114,30 @@ export const TurnGroup = memo(function TurnGroup({
   const processMessages = incomingProcessMessages ?? (message ? [message] : []);
   const finalMessage = incomingFinalMessage ?? message;
 
-  // ── Aggregate thinking across all process messages ────────────────────────
-  const messagesWithThinking = processMessages.filter(
-    m => m.reasoningContent && m.reasoningContent.trim().length > 0,
+  // ── Ordered process trace ────────────────────────────────────────────────
+  // The accordion used to flatten the whole turn: every reasoning string was
+  // joined into ONE ThinkingPill, and every tool call into one list below it.
+  // That merged later thoughts into the first bubble and re-ordered tools ahead
+  // of later thoughts. Instead, walk the turn in order and render one row per
+  // message. The final message joins the trace only when it carries no text
+  // (the parent passes the last process message again in that case, so the id
+  // guard keeps it from being drawn twice).
+  const trace: Message[] = [...processMessages];
+  const hasTextContent = (m?: Message) =>
+    !!m && typeof m.content === 'string' && m.content.trim().length > 0;
+  if (finalMessage && !hasTextContent(finalMessage) && finalMessage.id !== trace[trace.length - 1]?.id) {
+    trace.push(finalMessage);
+  }
+  const hasReasoning = (m: Message) =>
+    typeof m.reasoningContent === 'string' && m.reasoningContent.trim().length > 0;
+  const processTrace = trace.filter(
+    m => hasReasoning(m) || (m.toolCalls?.length ?? 0) > 0,
   );
-  const thinkingBlockCount = messagesWithThinking.length;
-  const allReasoning = messagesWithThinking
-    .map(m => m.reasoningContent ?? '')
-    .join('\n\n');
+  const thinkingBlockCount = processTrace.filter(hasReasoning).length;
   const hasThinking = thinkingBlockCount > 0;
-
-  // ── Aggregate tool calls across all process messages ─────────────────────
-  const allToolCalls = processMessages.flatMap(m => m.toolCalls || []);
+  const allToolCalls = processTrace.flatMap(m => m.toolCalls || []);
   const toolCount = allToolCalls.length;
-  const hasTools = toolCount > 0;
+  const hasProcess = processTrace.length > 0;
 
   // ── Streaming state ─────────────────────────────────────────────────────
   // Per-message `isStreaming` is used only for content hints. It flickers
@@ -172,8 +182,6 @@ export const TurnGroup = memo(function TurnGroup({
     finalMessage &&
     typeof finalMessage.content === 'string' &&
     finalMessage.content.trim().length > 0;
-
-  const hasProcess = hasThinking || hasTools;
 
   // ── Duration maths ───────────────────────────────────────────────────────
   const allMessages = [
@@ -303,19 +311,26 @@ export const TurnGroup = memo(function TurnGroup({
                   />
                 </button>
 
-                {/* Thinking block — aggregated from all process messages */}
-                {hasThinking && (
-                  <ThinkingPill
-                    content={allReasoning}
-                    streaming={isAnyStreaming}
-                    compacted={processMessages[0]?.compacted}
-                  />
-                )}
-
-                {/* Tool calls — aggregated from all process messages */}
-                {hasTools && (
-                  <ToolCallList toolCalls={allToolCalls} />
-                )}
+                {/* Process trace — one row per thing the model did, in order.
+                    Each message contributes its own thought pill (if it has
+                    reasoning) followed by its own tool calls. `streaming` is
+                    per-message, so only the message currently being written
+                    reads as "Thinking…"; finished thoughts stay labelled "Thought". */}
+                {processTrace.map((m, i) => {
+                  const tools = m.toolCalls || [];
+                  return (
+                    <div key={m.id || `m${i}`} className="flex flex-col gap-2">
+                      {hasReasoning(m) && (
+                        <ThinkingPill
+                          content={m.reasoningContent ?? ''}
+                          streaming={m.isStreaming}
+                          compacted={m.compacted}
+                        />
+                      )}
+                      {tools.length > 0 && <ToolCallList toolCalls={tools} />}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
