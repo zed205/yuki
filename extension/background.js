@@ -22,7 +22,7 @@ const CONFIG = {
   liveWsUrl: 'ws://localhost:3210/ws/browser-ext',
   devWsUrl: 'ws://localhost:3211/ws/browser-ext',
   protocol: 1,
-  version: '1.0.2',
+  version: '1.1.0',
   reconnectBaseMs: 1000,
   reconnectMaxMs: 15000,
   heartbeatMs: 15000,

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yuki Browser Control",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Lets the local Yuki agent control this browser via CDP. Works in any Chromium browser (Chrome/Edge/Brave).",
   "permissions": [
     "debugger",

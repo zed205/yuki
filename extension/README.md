@@ -41,6 +41,13 @@ To confirm it's connected, open the popup — it should read **"Connected to Yuk
 > **Tip:** On first run the extension will connect automatically. If Yuki isn't running,
 > it retries with backoff and keeps trying. Use **Reconnect** in the popup to force a retry.
 
+> **After updating Yuki:** an unpacked extension is **not** reloaded by a deploy. Go to the
+> extensions page and hit **Reload** (the circular arrow) on Yuki Browser Control, in each
+> browser that has it loaded. Until you do, the browser keeps running the *old* background
+> script — the socket still connects and older actions still work, so a stale extension is
+> otherwise invisible. Check the version shown on that page against `version` in
+> `manifest.json` to be sure which one you're actually running.
+
 ## Using it from the agent
 Ask Yuki to use your browser, e.g.:
 - "Open the Yuki dashboard in my browser and screenshot it."

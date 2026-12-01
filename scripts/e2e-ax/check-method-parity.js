@@ -79,5 +79,21 @@ const undocumented = enums.filter((n) => !new RegExp('`' + n + '`').test(proto))
 if (undocumented.length) bad('in the enum but absent from PROTOCOL.md: ' + undocumented.join(', '));
 else ok('every enum name is documented in PROTOCOL.md');
 
+// ---- extension version: manifest vs CONFIG ---------------------------------
+// background.js reports CONFIG.version to the server and the popup, while Chrome
+// shows the manifest version. They drift silently otherwise, and the manifest
+// number is the only way to confirm the unpacked extension actually reloaded
+// after a deploy - a stale extension is otherwise invisible, since the socket
+// still connects and older actions still work.
+const manifestVer = (JSON.parse(read('extension/manifest.json')).version || '').trim();
+// Scoped to the CONFIG block on purpose: buildHar also writes a literal
+// `version: '1.2'` (the HAR spec version), which an unanchored search would
+// happily pick up instead of the extension's own version.
+const cfgBlock = (/const CONFIG\s*=\s*\{[\s\S]*?\n\};/.exec(bg) || [''])[0];
+const configVer = ((/\bversion:\s*'([^']+)'/.exec(cfgBlock) || [])[1] || '').trim();
+if (!manifestVer || !configVer) bad('could not read an extension version (manifest: ' + (manifestVer || 'none') + ', CONFIG: ' + (configVer || 'none') + ')');
+else if (manifestVer !== configVer) bad('extension version mismatch: manifest.json says ' + manifestVer + ' but CONFIG in background.js says ' + configVer);
+else ok('manifest.json and CONFIG agree on the extension version (' + manifestVer + ')');
+
 console.log(`\n${fail ? fail + ' FAILED' : 'OK'}`);
 process.exit(fail ? 1 : 0);
