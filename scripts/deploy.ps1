@@ -2,7 +2,7 @@
 #
 #   pwsh scripts/deploy.ps1                 # latest tag
 #   pwsh scripts/deploy.ps1 -Ref v0.2.0
-#   pwsh scripts/deploy.ps1 -Ref main
+#   pwsh scripts/deploy.ps1 -Ref master
 #
 # Build strategy: build in-place in the repo, then copy only runtime files
 # to D:\Apps\YukiWeb. No staging dir, no folder swap.
@@ -160,7 +160,7 @@ if (-not $Ref) {
     # No tag points at HEAD; use the most recent tag reachable from HEAD.
     $Ref = git -C $repo describe --tags --abbrev=0 2>$null
   }
-  if (-not $Ref) { $Ref = 'main' }
+  if (-not $Ref) { $Ref = 'master' }
   Write-Host "No -Ref given; using '$Ref'"
 }
 
