@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect, memo } from 'react';
+import { useState, useRef, memo } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { ThinkingPill, ToolCallList } from './message-bubble';
 import { MessageBubble } from './message-bubble';
@@ -37,13 +37,13 @@ export interface TurnGroupProps {
 /**
  * Renders an assistant turn as a Codex Desktop-style accordion:
  *
- * - While the turn is live: the trace stays open (thinking, tools, text) so
- *   you can watch the model work. It stays open as each new thought or tool
- *   call lands — it does not flicker shut between round-trips.
- * - Once the turn settles: it collapses to a single-line header
- *   "thought 3 · 5 tools", with the final reply always visible below.
- * - Clicking the header toggles it, and that choice sticks — later work
- *   arriving in the turn never overrides a manual expand or collapse.
+ * - It is collapsed by default — live turns included — showing a single-line
+ *   summary "thought 3 · 5 tools" (or "thinking · M tools" while the turn is
+ *   still working), with the final reply always visible below it.
+ * - Clicking the summary opens the full trace: thinking, tools, in order.
+ * - Once the turn settles the summary gains its duration ("· 1m 12s").
+ * - Only a click ever changes that state: neither new work arriving in the
+ *   turn nor the turn finishing will open or close it on its own.
  *
  * Accepts either:
  *  - `processMessages` + `finalMessage` for grouped turns (multiple messages)
@@ -150,32 +150,15 @@ export const TurnGroup = memo(function TurnGroup({
   const turnLive = isTurnLive ?? isAnyStreaming;
 
   // ── Expand / collapse state ──────────────────────────────────────────────
-  // Two signals, so automatic behaviour and the user's clicks never fight:
-  //  - manual=false → the accordion follows the turn: open while it is live,
-  //    folded once it settles.
-  //  - manual=true  → the user's explicit choice; it sticks for the lifetime
-  //    of the group, so new thoughts/tool calls arriving later never override
-  //    it (and neither does the brief un-streaming gap between round-trips).
-  // The component instance is keyed by the parent's stable group key, so a
-  // "lifetime" here is exactly one turn-group — a session switch or transcript
-  // restructure produces a fresh instance with fresh auto state.
-  const [ui, setUi] = useState<{ open: boolean; manual: boolean }>({
-    open: turnLive,
-    manual: false,
-  });
-  const expanded = ui.open;
+  // Collapsed by default, for live turns too: the group shows only its summary
+  // line until the reader clicks it open. Nothing here is driven by `turnLive`
+  // any more, so a turn working never pops its trace open underneath the
+  // reply, and a click is never undone by the next thought or tool call
+  // landing (or by the brief un-streaming gap between round-trips).
+  const [expanded, setExpanded] = useState(false);
 
-  useEffect(() => {
-    setUi((prev) => {
-      if (prev.manual) return prev;
-      return prev.open === turnLive ? prev : { ...prev, open: turnLive };
-    });
-  }, [turnLive]);
-
-  const expandGroup = () =>
-    setUi((prev) => ({ ...prev, manual: true, open: true }));
-  const collapseGroup = () =>
-    setUi((prev) => ({ ...prev, manual: true, open: false }));
+  const expandGroup = () => setExpanded(true);
+  const collapseGroup = () => setExpanded(false);
 
   // ── Text content check ───────────────────────────────────────────────────
   const hasText =
