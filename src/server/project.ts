@@ -95,7 +95,9 @@ export function loadProjects(): void {
 
 export function getProjects(): Project[] {
   const db: Database.Database = getDb();
-  const rows = db.prepare('SELECT * FROM projects').all() as { id: string; name: string; path: string; created_at: number; updated_at: number }[];
+  // rowid is a stable tiebreaker for rows sharing a sort_order (e.g. legacy
+  // rows backfilled before the column existed).
+  const rows = db.prepare('SELECT * FROM projects ORDER BY sort_order, rowid').all() as { id: string; name: string; path: string; created_at: number; updated_at: number }[];
   return rows.map(toProject);
 }
 
@@ -117,9 +119,11 @@ export function createProject(name: string, folderPath?: string): Project {
   const id = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   const now = Date.now();
   const db: Database.Database = getDb();
+  // New projects append after the existing ones.
+  const { maxOrder } = db.prepare('SELECT COALESCE(MAX(sort_order), -1) as maxOrder FROM projects').get() as { maxOrder: number };
   db.prepare(
-    'INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(id, name, dir, now, now);
+    'INSERT INTO projects (id, name, path, created_at, updated_at, sort_order) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(id, name, dir, now, now, maxOrder + 1);
 
   return toProject({ id, name, path: dir, created_at: now, updated_at: now });
 }
@@ -144,32 +148,30 @@ export function deleteProject(id: string): boolean {
 export function reorderProjects(ids: string[]): boolean {
   const db: Database.Database = getDb();
 
-  const known = ids
-    .filter(id => id !== 'default')
-    .map(id => db.prepare('SELECT * FROM projects WHERE id = ?').get(id))
-    .filter((r): r is { id: string; name: string; path: string; created_at: number; updated_at: number } => !!r);
+  // Current persisted order (same ordering getProjects() uses).
+  const existing = (
+    db.prepare('SELECT id FROM projects ORDER BY sort_order, rowid').all() as { id: string }[]
+  ).map(r => r.id);
+  const existingSet = new Set(existing);
 
-  const knownIds = new Set(ids.filter(id => id !== 'default'));
-  const unknownRows = db.prepare('SELECT * FROM projects WHERE id NOT IN (' + known.map(() => '?').join(',') + ')').all(...knownIds.size ? [...knownIds] : []) as { id: string; name: string; path: string; created_at: number; updated_at: number }[];
+  // Requested order: keep only ids that exist, de-duplicated, in request order.
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id === 'string' && existingSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  }
+  // Projects omitted from the request keep their relative order at the end,
+  // so a partial payload can never orphan or duplicate rows.
+  for (const id of existing) {
+    if (!seen.has(id)) ordered.push(id);
+  }
 
-  const defaultProject = db.prepare('SELECT * FROM projects WHERE id = ?').get('default') as { id: string; name: string; path: string; created_at: number; updated_at: number } | undefined;
-
-  // Start a transaction for atomic updates
   const trx = db.transaction(() => {
-    // Reset all order (we use the row's natural order from the query)
-    // Since we don't have an explicit order column, we rely on the sequence returned
-    // Re-insert projects in the desired order
-    const allProjects = [...known, ...unknownRows];
-    // Delete all non-default projects
-    if (knownIds.size > 0) {
-      db.prepare('DELETE FROM projects WHERE id IN (' + known.map(() => '?').join(',') + ')').run(...known.map(p => p.id));
-    }
-    // Re-insert in new order
-    for (const p of allProjects) {
-      db.prepare(
-        'INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-      ).run(p.id, p.name, p.path, p.created_at, p.updated_at);
-    }
+    const stmt = db.prepare('UPDATE projects SET sort_order = ? WHERE id = ?');
+    ordered.forEach((id, i) => stmt.run(i, id));
   });
   trx();
 

@@ -28,7 +28,8 @@ function getDbInstance(): Database.Database {
         name       TEXT NOT NULL,
         path       TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS plans (
@@ -178,6 +179,14 @@ function getDbInstance(): Database.Database {
     }
     if ((_db.prepare('PRAGMA table_info(model_variants)').all() as Array<{ name: string }>).some(c => c.name === 'enabled')) {
       _db.exec('ALTER TABLE model_variants DROP COLUMN enabled');
+    }
+    // Projects gain an explicit sort_order column so user-defined ordering
+    // (drag & drop) persists without relying on rowid/insert order.
+    const projectColumns = _db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
+    if (!projectColumns.some(c => c.name === 'sort_order')) {
+      _db.exec('ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+      // Preserve the previous implicit insertion order.
+      _db.exec('UPDATE projects SET sort_order = rowid');
     }
   }
 

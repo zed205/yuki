@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS projects (
     name        TEXT NOT NULL,
     path        TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    sort_order  INTEGER NOT NULL DEFAULT 0
 );
 
 -- --------------------------------------------------------------------------
