@@ -121,6 +121,8 @@ const defaultConfig: Config = {
 let config: Config = { ...defaultConfig };
 let activeModelName: string | undefined;
 let thinkingOverride: boolean | undefined = undefined;
+/** True until the first hydrateModelsFromDb() pass has run in this process. */
+let modelsHydrated = false;
 
 export function loadEnvFile(): void {
   try {
@@ -388,6 +390,7 @@ function seedModelsFromConfigFile(): void {
  */
 export function hydrateModelsFromDb(): void {
   try {
+    const isFirstHydration = !modelsHydrated;
     if (listModelRows().length === 0) {
       seedModelsFromConfigFile();
     }
@@ -395,13 +398,21 @@ export function hydrateModelsFromDb(): void {
     if (models.length === 0) return; // nothing in DB — keep file/default models
     const variantsByModel = buildVariantsMap();
     config.models = flattenModels(models, variantsByModel);
+    modelsHydrated = true;
     const dbActive = getSetting('activeModel');
     if (dbActive) config.activeModel = dbActive;
     deleteSetting('backupModel'); // legacy key — backup models have been removed
     if (!config.activeModel || !getNamedModels().some(m => m.name === config.activeModel)) {
       config.activeModel = getNamedModels()[0]?.name;
     }
-    if (!activeModelName) {
+    // The DB is the source of truth for the active selection, but loadConfig()
+    // seeds activeModelName from config.json *before* this runs. The picker only
+    // persists to the DB, so the file value goes stale and would otherwise win
+    // every restart. Correct the in-memory name on the first hydration pass,
+    // using the already-validated config.activeModel (never a raw DB string, so a
+    // deleted model can't be restored). Later passes must not clobber a live
+    // selection made through the UI.
+    if (isFirstHydration || !activeModelName) {
       activeModelName = config.activeModel || getNamedModels()[0]?.name;
     }
   } catch (err) {
