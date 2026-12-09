@@ -7,9 +7,19 @@ import { splitLines } from './utils/line-endings';
  * The previous heuristic (chars / 4) undercounted real prompt tokens by ~68% on
  * research-heavy sessions full of punctuation-dense HTML/markdown, code and
  * fetched pages. Conversations therefore sailed past the model window long before
- * compaction was considered. Estimates here are deliberately pessimistic and are
- * calibrated at runtime against the provider's reported prompt_tokens, which is
- * the only ground truth available.
+ * compaction was considered.
+ *
+ * Estimates start deliberately pessimistic (DEFAULT_CHARS_PER_TOKEN) and tighten
+ * as soon as the provider reports a real prompt_tokens count: `calibrateFromUsage`
+ * folds that ground truth back into `session.charsPerToken`, which the estimators
+ * then prefer over the configured default. That feedback loop only works if the
+ * usage object survives the stream loop — see the `chunk.usage` capture in
+ * agent.ts callLLM, which was once unreachable and left calibration dead for
+ * entire sessions.
+ *
+ * `countReasoning` closes the other gap: reasoning the engine strips at prefill
+ * must not be billed, or every estimate is inflated by whatever fraction of the
+ * transcript that reasoning makes up.
  */
 
 // Deliberately pessimistic: compacting a little early is free, a 400 is not.
@@ -26,18 +36,53 @@ const CALIBRATION_WEIGHT = 0.3;
 
 export type BudgetConfig = Partial<ContextManagementConfig> & {
   imageTokensPerImage?: number;
+  /**
+   * Whether stored reasoning actually reaches the model. When the active model
+   * opts out of `preserve_thinking` the engine strips historical reasoning at
+   * prefill, so charging its characters inflates every estimate — measured at
+   * 39.8% of counted characters on a real 112-message request, a 1.39x
+   * over-count that made compaction fire near 53% of the context window.
+   *
+   * Only ever set to `false` by the caller when the provider is known to strip;
+   * the default (undefined/true) keeps counting, which errs pessimistic.
+   */
+  countReasoning?: boolean;
 };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Callers pass either the whole app config or its `contextManagement` slice;
+ * accept both so a stray root object cannot silently drop the setting and fall
+ * back to the default.
+ */
+function cmOf(cfg?: BudgetConfig | Record<string, any> | null): BudgetConfig | null {
+  if (!cfg) return null;
+  const inner = (cfg as any).contextManagement;
+  return inner && typeof inner === 'object' ? inner : (cfg as BudgetConfig);
+}
+
 export function resolveCharsPerToken(session?: Partial<Session> | null, cfg?: BudgetConfig | null): number {
-  const configured = session?.charsPerToken ?? cfg?.charsPerToken;
+  const configured = session?.charsPerToken ?? cmOf(cfg)?.charsPerToken;
   if (typeof configured === 'number' && configured > 0) {
     return clamp(configured, MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN);
   }
   return DEFAULT_CHARS_PER_TOKEN;
+}
+
+/**
+ * Whether reasoning characters should be charged. Defaults to true: an
+ * unknown answer must never under-count, or a turn slips past the window and
+ * comes back as a provider 400.
+ */
+export function resolveCountReasoning(
+  cfg?: BudgetConfig | Record<string, any> | null,
+  explicit?: boolean,
+): boolean {
+  if (typeof explicit === 'boolean') return explicit;
+  return cmOf(cfg)?.countReasoning !== false;
 }
 
 export function textTokens(text: string | undefined | null, cpt: number): number {
@@ -79,11 +124,18 @@ export function contentTokens(content: unknown, cpt: number, imageTokensPerImage
  * Stored images are intentionally not counted: history replay only forwards
  * `content` (agent.ts rebuild), so old base64 blobs never re-enter the prompt.
  */
-export function sessionMessageTokens(msg: Message, cpt: number, imageTokensPerImage: number): number {
+export function sessionMessageTokens(
+  msg: Message,
+  cpt: number,
+  imageTokensPerImage: number,
+  countReasoning = true,
+): number {
   let total = contentTokens(msg.content, cpt, imageTokensPerImage) + PER_MESSAGE_OVERHEAD_TOKENS;
-  if (msg.reasoningContent) total += textTokens(msg.reasoningContent, cpt);
+  if (countReasoning && msg.reasoningContent) total += textTokens(msg.reasoningContent, cpt);
   for (const tc of msg.toolCalls || []) {
-    total += textTokens(JSON.stringify(tc.parameters ?? {}), cpt) + PER_TOOL_CALL_OVERHEAD_TOKENS;
+    total += textTokens(JSON.stringify(tc.parameters ?? {}), cpt)
+      + textTokens(tc.name ?? '', cpt)
+      + PER_TOOL_CALL_OVERHEAD_TOKENS;
     if (tc.result) {
       // A raw image tool-result replayed as a plain-text tool message costs the
       // base64 character count if charged as text (~70k tokens for one 900px
@@ -100,9 +152,11 @@ export function estimateSessionTokens(
   session: Session,
   cfg?: BudgetConfig | null,
   overheadChars = 0,
+  countReasoning?: boolean,
 ): number {
   const cpt = resolveCharsPerToken(session, cfg);
   const imageTokens = cfg?.imageTokensPerImage || 1024;
+  const reasoning = resolveCountReasoning(cfg, countReasoning);
   let total = Math.ceil(overheadChars / cpt);
   // Only the messages the next request actually replays are counted. Compacted
   // and pruned turns stay in the log for the user but are never re-sent to the
@@ -110,7 +164,7 @@ export function estimateSessionTokens(
   // built on it) climb well past the real prompt size on long, compacted
   // sessions.
   for (const msg of replayedMessages(session)) {
-    total += sessionMessageTokens(msg, cpt, imageTokens);
+    total += sessionMessageTokens(msg, cpt, imageTokens, reasoning);
   }
   return total;
 }
@@ -149,13 +203,15 @@ export function estimateRequestTokens(
   messages: Array<Record<string, any>>,
   session?: Partial<Session> | null,
   cfg?: BudgetConfig | null,
+  countReasoning?: boolean,
 ): number {
   const cpt = resolveCharsPerToken(session, cfg);
   const imageTokens = cfg?.imageTokensPerImage || 1024;
+  const reasoning = resolveCountReasoning(cfg, countReasoning);
   let total = 0;
   for (const msg of messages) {
     total += contentTokens(msg.content, cpt, imageTokens) + PER_MESSAGE_OVERHEAD_TOKENS;
-    if (msg.reasoning_content) total += textTokens(msg.reasoning_content, cpt);
+    if (reasoning && msg.reasoning_content) total += textTokens(msg.reasoning_content, cpt);
     for (const tc of msg.tool_calls || []) {
       total += textTokens(JSON.stringify(tc.function?.arguments ?? tc.arguments ?? {}), cpt)
         + textTokens(tc.function?.name ?? tc.name ?? '', cpt)
@@ -166,7 +222,10 @@ export function estimateRequestTokens(
 }
 
 /** Raw character weight of a request array — the numerator used for calibration. */
-export function requestChars(messages: Array<Record<string, any>>): number {
+export function requestChars(
+  messages: Array<Record<string, any>>,
+  countReasoning = true,
+): number {
   let total = 0;
   for (const msg of messages) {
     if (typeof msg.content === 'string') {
@@ -179,7 +238,7 @@ export function requestChars(messages: Array<Record<string, any>>): number {
     } else if (msg.content != null) {
       total += String(msg.content).length;
     }
-    if (msg.reasoning_content) total += msg.reasoning_content.length;
+    if (countReasoning && msg.reasoning_content) total += msg.reasoning_content.length;
     for (const tc of msg.tool_calls || []) {
       total += JSON.stringify(tc.function?.arguments ?? tc.arguments ?? {}).length;
       total += (tc.function?.name ?? tc.name ?? '').length;
@@ -288,8 +347,11 @@ export function requestImageCount(messages: Array<Record<string, any>>): number 
  * calibrateFromUsage and charsPerToken measures the real text rate (~4.9 for
  * code+prose) instead of a value dragged toward the floor by base64.
  */
-export function requestTextChars(messages: Array<Record<string, any>>): number {
-  return Math.max(0, requestChars(messages) - requestBase64Chars(messages));
+export function requestTextChars(
+  messages: Array<Record<string, any>>,
+  countReasoning?: boolean,
+): number {
+  return Math.max(0, requestChars(messages, countReasoning) - requestBase64Chars(messages));
 }
 
 /**

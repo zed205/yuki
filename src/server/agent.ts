@@ -767,7 +767,7 @@ export class Agent {
       // Feeding base64 characters in here is what walked chars/token down to
       // 3.88 on an image-heavy session, after which every estimate under-counted
       // the request that followed.
-      this.lastTextChars = requestTextChars(messages) + this.toolDefsOverheadChars();
+      this.lastTextChars = requestTextChars(messages, this.preserveThinkingFor()) + this.toolDefsOverheadChars();
       this.lastImageTokens = requestImageCount(messages) * (config.imageTokensPerImage || 1024);
 
       let response;
@@ -1248,6 +1248,18 @@ export class Agent {
 
       for await (const chunk of stream) {
         resetStaleTimeout();
+
+        // Capture usage BEFORE the delta guard below. Providers that honour
+        // `stream_options.include_usage` send the usage block in a terminal
+        // chunk with `"choices":[]` — i.e. no delta at all. Short-circuiting on
+        // `!delta` discarded it, which silently killed calibration
+        // (`calibrateFromUsage`), the `lastActualTokens` anchor in
+        // `projectedNextTokens`, and the provider-accurate context label,
+        // leaving every estimate on the blind chars/cpt heuristic.
+        if (chunk.usage) {
+          usageResult = { promptTokens: chunk.usage.prompt_tokens ?? 0 };
+        }
+
         const delta = chunk.choices?.[0]?.delta;
         if (!delta) continue;
 
@@ -1274,10 +1286,6 @@ export class Agent {
             if (tc.function?.name) acc.name = tc.function.name;
             if (tc.function?.arguments) acc.arguments += tc.function.arguments;
           }
-        }
-
-        if (chunk.usage) {
-          usageResult = { promptTokens: chunk.usage.prompt_tokens ?? 0 };
         }
       }
 
@@ -2055,8 +2063,8 @@ export class Agent {
       // a fresh full estimate for the first call or after a compaction splice.
       const projected = Math.ceil(
         (lastActualPromptTokens > 0
-          ? lastActualPromptTokens + estimateRequestTokens(messages.slice(subAgentBaseMsgCount), undefined, childConfig)
-          : estimateRequestTokens(messages, undefined, childConfig))
+          ? lastActualPromptTokens + estimateRequestTokens(messages.slice(subAgentBaseMsgCount), undefined, childConfig, this.preserveThinkingFor(modelName))
+          : estimateRequestTokens(messages, undefined, childConfig, this.preserveThinkingFor(modelName)))
         * safetyMargin,
       );
 
@@ -2215,7 +2223,8 @@ export class Agent {
     if (opts.signal.aborted) return false;
 
     // Estimate tokens the same way the main agent does.
-    const liveEstimate = estimateRequestTokens(messages, undefined, opts.childConfig);
+    const keepReasoning = this.preserveThinkingFor(opts.modelName);
+    const liveEstimate = estimateRequestTokens(messages, undefined, opts.childConfig, keepReasoning);
     if (liveEstimate <= opts.ctxWindow * 0.85) return false;
 
     // Keep head (system + task) and newest turns (~40% of window).
@@ -2224,7 +2233,7 @@ export class Agent {
     let tailStart = messages.length;
     let tailChars = 0;
     while (tailStart > headCount) {
-      const size = estimateRequestTokens([messages[tailStart - 1]], undefined, opts.childConfig);
+      const size = estimateRequestTokens([messages[tailStart - 1]], undefined, opts.childConfig, keepReasoning);
       if (tailChars + size > tailLimit) break;
       tailChars += size;
       tailStart--;
@@ -2621,14 +2630,34 @@ export class Agent {
   }
 
   private estimateSessionTokens(session: Session, config: any): number {
-    return estimateSessionTokens(session, config, this.toolDefsOverheadChars());
+    return estimateSessionTokens(session, config, this.toolDefsOverheadChars(), this.preserveThinkingFor());
   }
 
   /**
-   * Accurate projected prompt size for a session, for the UI context label.
-   * Delegates to the same calibrated, replay-accurate estimator that compaction
-   * relies on (plus the tool-schema overhead), so the label can no longer
-   * diverge from what actually gets sent.
+   * Whether historical reasoning reaches the model, mirroring the
+   * `chat_template_kwargs` that callLLM sends. When the active model has
+   * thinking on but `preserve_thinking` off, the engine strips reasoning_content
+   * from every replayed turn, so counting those characters bills the conversation
+   * for tokens the provider never sees.
+   *
+   * Anything not positively known to strip keeps counting: thinking disabled,
+   * unknown model, or `preserveThinking` unset (the engine default is true). An
+   * under-count lets a turn reach the provider over the window and come back a
+   * 400, which is strictly worse than compacting a little early.
+   */
+  private preserveThinkingFor(targetModel?: string): boolean {
+    if (!getEffectiveThinking(targetModel)) return true;
+    return getAgentModel(targetModel).preserveThinking ?? true;
+  }
+
+  /**
+   * Projected prompt size for a session, for the UI context label.
+   *
+   * Shares the replay filter, calibration and preserve_thinking handling with
+   * the compaction guard, but is NOT the same number as `projectedNextTokens`:
+   * that one anchors on the provider's confirmed prompt count plus a margin and
+   * adds tool-schema overhead, so it reads higher. The label deliberately
+   * applies no safety margin — it should describe the context, not the budget.
    */
   getProjectedContextTokens(session: Session, config: any = getConfig()): number {
     return this.estimateSessionTokens(session, config);
@@ -2658,12 +2687,16 @@ export class Agent {
     const cm = config.contextManagement || {};
     const margin = cm.estimateSafetyMargin ?? 1.15;
     const base = this.lastActualTokens > 0 ? this.lastActualTokens : (session.lastPromptTokens ?? 0);
+    // Count only the reasoning the provider will actually keep, matching what
+    // callLLM sends. Same flag on both branches — a delta branch that bills
+    // stripped reasoning would reintroduce the over-count on every tool call.
+    const keepReasoning = this.preserveThinkingFor();
     let predicted: number;
     if (base > 0) {
-      predicted = base + estimateRequestTokens(messages.slice(this.baseMsgCount), session, config);
+      predicted = base + estimateRequestTokens(messages.slice(this.baseMsgCount), session, config, keepReasoning);
     } else {
       const cpt = resolveCharsPerToken(session, cm);
-      predicted = estimateRequestTokens(messages, session, config)
+      predicted = estimateRequestTokens(messages, session, config, keepReasoning)
         + Math.ceil(this.toolDefsOverheadChars() / cpt);
     }
     return Math.ceil(predicted * margin);
