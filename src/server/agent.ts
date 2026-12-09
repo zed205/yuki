@@ -13,6 +13,7 @@ import {
 } from './goals';
 import { getAgentModel, getActiveModelName, setActiveModelName, getNamedModels, loadVoiceSystemPrompt, getEffectiveThinking, getSubAgentConfig, getModelReasoningEffort } from './config';
 import { getProject } from './project';
+import { askQuestion, normalizeQuestions, rejectAllQuestions } from './question';
 import { AudioPipeline } from './audio';
 import { BrowserAutomation } from './browser';
 import type { BrowserExtension } from './browser-ext';
@@ -232,6 +233,9 @@ const SUBAGENT_TOOL_EXCLUSIONS = [
   ...subAgentToolNames,
   'plan_create', 'plan_update', 'plan_get', 'plan_remove',
   'attachment_list', 'save_attached_file',
+  // Questions are answered by the human at the keyboard; a sub-agent has no
+  // session UI of its own, so it must never block on a modal.
+  'ask_user',
 ];
 
 /**
@@ -475,6 +479,10 @@ export class Agent {
   stop() {
     this.cancelled = true;
     this.abortController?.abort();
+    // A blocked ask_user tool call would otherwise hang forever after a stop:
+    // reject any pending questions so the turn unwinds cleanly.
+    const rejected = rejectAllQuestions('The action was stopped by the user');
+    if (rejected > 0) console.log(`[question] rejected ${rejected} pending question(s) on stop`);
     // A user-visible "stop" means stop everything, including delegated work.
     const cancelled = cancelAllSubAgents('cancelled by user');
     if (cancelled > 0) console.log(`[subagent] cancelled ${cancelled} running/queued sub-agent(s)`);
@@ -1668,6 +1676,28 @@ export class Agent {
         if (!sessionId) return 'Error: no active session';
         removeGoal(sessionId);
         return 'Completed goal removed.';
+      }
+      case 'ask_user': {
+        // Block the turn until the user answers through the chat UI modal
+        // (opencode-style). The question:asked event is broadcast by the
+        // question registry; index.ts wires it to every connected client.
+        if (!sessionId) {
+          return 'Error: ask_user is only available inside a chat session — there is no UI to present the question to.';
+        }
+        const questions = normalizeQuestions(params.questions);
+        if (questions.length === 0) {
+          return 'Error: ask_user needs at least one question with at least one option. Shape: { questions: [{ question, header?, options: [{ label, description? }], multiple? }] }.';
+        }
+        console.log(`[agent] ask_user: blocking on ${questions.length} question(s) for session ${sessionId}`);
+        // Throws QuestionRejectedError when the user dismisses or the turn is
+        // stopped — runToolBatch turns that into an error result for the model.
+        const answers = await askQuestion({ sessionId, questions, toolCallId: toolCall.id });
+        const format = (i: number) => {
+          const a = answers[i];
+          return a && a.length > 0 ? a.join(', ') : 'Unanswered';
+        };
+        const formatted = questions.map((q, i) => `"${q.question}"="${format(i)}"`).join(', ');
+        return `User has answered your questions: ${formatted}. You can now continue with the user's answers in mind.`;
       }
       case 'spawn_agent':
         return await this.spawnSubAgent(params, sessionId);

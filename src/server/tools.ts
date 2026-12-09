@@ -797,6 +797,44 @@ export const toolDefinitions: Array<{type:string; function:{name:string; descrip
   {
     type: 'function',
     function: {
+      name: 'ask_user',
+      description: 'Ask the user questions and wait for their answers. This BLOCKS execution until the user responds through a modal dialog in the chat UI. Use this when you need to: 1. Gather user preferences or requirements 2. Clarify ambiguous instructions 3. Get decisions on implementation choices as you work 4. Offer choices about what direction to take. Usage notes: - The user can always type a custom answer, so do not include "Other" or catch-all options - Answers are returned as arrays of the selected option labels - If you recommend a specific option, make it the first option and append "(Recommended)" to its label - Keep each question self-contained and each option label short (1-5 words)',
+      parameters: {
+        type: 'object',
+        properties: {
+          questions: {
+            type: 'array',
+            description: 'Questions to ask (1-4).',
+            items: {
+              type: 'object',
+              properties: {
+                question: { type: 'string', description: 'Complete question text.' },
+                header: { type: 'string', description: 'Very short label for the question (max 30 chars), shown as a chip above the question.' },
+                options: {
+                  type: 'array',
+                  description: 'Available choices (2-12).',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      label: { type: 'string', description: 'Display text (1-5 words, concise).' },
+                      description: { type: 'string', description: 'Explanation of the choice.' },
+                    },
+                    required: ['label'],
+                  },
+                },
+                multiple: { type: 'boolean', description: 'Allow selecting multiple options (default false).' },
+              },
+              required: ['question', 'options'],
+            },
+          },
+        },
+        required: ['questions'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'read',
       description: 'Read the contents of a file or directory listing. Output is truncated to the configured max lines (see environment context). Full output is saved to a temp file for later access.',
       parameters: {

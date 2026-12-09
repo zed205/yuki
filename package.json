@@ -14,6 +14,7 @@
     "dev": "npx concurrently \"npm run dev:client\" \"npm run dev:server\"",
     "dev:watch": "npx nodemon --exec ts-node src/server/index.ts",
     "test": "ts-node tests/context-budget.test.ts",
+    "test:question": "ts-node tests/question.test.ts && ts-node tests/question-agent.test.ts",
     "deploy": "pwsh -NoProfile -File scripts/deploy.ps1",
     "deploy:latest": "pwsh -NoProfile -File scripts/deploy.ps1 -Ref main",
     "deploy:rollback": "pwsh -NoProfile -File scripts/deploy.ps1 -Rollback"

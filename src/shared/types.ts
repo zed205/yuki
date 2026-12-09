@@ -311,6 +311,64 @@ export interface ToolResultEvent extends WSEvent {
   };
 }
 
+// Question service (ask_user tool) — the agent blocks on these until the
+// user answers (or dismisses) them in the chat UI modal.
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionInfo {
+  question: string;
+  /** Very short label shown as a chip (max ~30 chars). */
+  header?: string;
+  options: QuestionOption[];
+  /** Allow selecting multiple options. */
+  multiple?: boolean;
+}
+
+export interface QuestionRequest {
+  id: string;
+  sessionId: string;
+  /** Tool call blocked on this question. */
+  toolCallId?: string;
+  questions: QuestionInfo[];
+  createdAt: number;
+}
+
+export interface QuestionAskedEvent extends WSEvent {
+  type: 'question:asked';
+  data: {
+    request: QuestionRequest;
+  };
+}
+
+export interface QuestionRepliedEvent extends WSEvent {
+  type: 'question:replied';
+  data: {
+    requestId: string;
+    sessionId: string;
+    /** One array of selected labels per question. */
+    answers: string[][];
+  };
+}
+
+export interface QuestionRejectedEvent extends WSEvent {
+  type: 'question:rejected';
+  data: {
+    requestId: string;
+    sessionId: string;
+    reason?: string;
+  };
+}
+
+export interface QuestionListEvent extends WSEvent {
+  type: 'question:list';
+  data: {
+    questions: QuestionRequest[];
+  };
+}
+
 export interface StreamingChunkEvent extends WSEvent {
   type: 'chat:chunk';
   data: {

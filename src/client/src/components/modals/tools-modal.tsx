@@ -30,6 +30,8 @@ const BUILTIN_TOOLS = new Set([
   'read', 'write', 'edit', 'patch', 'glob', 'grep',
   'shell',
   'web_search', 'web_fetch',
+  // Questions — the agent blocks on a modal until the user answers.
+  'ask_user',
 ]);
 
 /** Tool groups that remain toggleable in the modal (Browser, Desktop, etc). */

@@ -9,6 +9,14 @@ import { BrowserExtension } from './browser-ext';
 import { DesktopAutomation } from './automation';
 import { MCPManager } from './mcp';
 import { toolNames, subAgentToolNames } from './tools';
+import {
+  listQuestions,
+  normalizeAnswers,
+  rejectQuestion,
+  rejectQuestionsForSession,
+  replyQuestion,
+  setQuestionBroadcaster,
+} from './question';
 import { planGet, loadPlans } from './plan';
 import { loadProjects, getProjects, getProject, createProject, renameProject, deleteProject, reorderProjects } from './project';
 import { Session, Message, Attachment } from '../shared/types';
@@ -904,6 +912,18 @@ setInterval(() => {
 const wss = new WebSocketServer({ noServer: true });
 const extWss = new WebSocketServer({ noServer: true });
 
+// Question service (ask_user tool): push question events to EVERY connected
+// chat client, so the answering modal appears no matter which session view is
+// open, and all windows stay in sync when a question is answered/dismissed.
+setQuestionBroadcaster((type, data) => {
+  const payload = JSON.stringify({ type, data });
+  for (const client of wss.clients) {
+    if (client.readyState === 1) {
+      try { client.send(payload); } catch { /* client may be gone */ }
+    }
+  }
+});
+
 server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url || '/', `http://${request.headers.host}`);
 
@@ -1054,6 +1074,13 @@ wss.on('connection', (ws) => {
 
   sendPlanUpdate(ws, session.id);
   sendContextUpdate(ws, session);
+
+  // Re-sync any questions that are still awaiting an answer (covers page
+  // reloads and reconnects while the agent is blocked on ask_user).
+  const pendingQuestions = listQuestions();
+  if (pendingQuestions.length > 0) {
+    ws.send(JSON.stringify({ type: 'question:list', data: { questions: pendingQuestions } }));
+  }
 
   ws.on('message', async (data) => {
     try {
@@ -1246,6 +1273,44 @@ wss.on('connection', (ws) => {
         }));
       }
 
+      // ── Question service (ask_user tool) ────────────────────────────────
+      // Answers/dismissals arrive from the question modal in the chat UI.
+      // question:replied / question:rejected are broadcast to all clients by
+      // the registry itself, so no per-socket ack is needed on success.
+
+      if (message.type === 'question:reply') {
+        const requestId = String(message.data?.requestId || '');
+        const answers = normalizeAnswers(message.data?.answers);
+        const ok = replyQuestion(requestId, answers);
+        if (!ok) {
+          ws.send(JSON.stringify({
+            type: 'question:error',
+            data: { requestId, message: 'That question is no longer waiting for an answer.' },
+          }));
+        }
+        return;
+      }
+
+      if (message.type === 'question:reject') {
+        const requestId = String(message.data?.requestId || '');
+        const ok = rejectQuestion(requestId, 'The user dismissed this question');
+        if (!ok) {
+          ws.send(JSON.stringify({
+            type: 'question:error',
+            data: { requestId, message: 'That question is no longer waiting for an answer.' },
+          }));
+        }
+        return;
+      }
+
+      if (message.type === 'question:list') {
+        ws.send(JSON.stringify({
+          type: 'question:list',
+          data: { questions: listQuestions() },
+        }));
+        return;
+      }
+
       if (message.type === 'subagent:kill') {
         const agentId = String(message.data?.agentId || '');
         const ok = agent.cancelSubAgentById(agentId);
@@ -1419,6 +1484,9 @@ wss.on('connection', (ws) => {
       if (message.type === 'session:delete') {
         const id = message.data.sessionId;
         if (id && getSessionRow(id)) {
+          // A question blocked on this session can never be answered once the
+          // session is gone — reject it so the agent's turn can unwind.
+          rejectQuestionsForSession(id, 'The session was deleted');
           deleteSessionById(id);
           ws.send(JSON.stringify({
             type: 'session:deleted',
